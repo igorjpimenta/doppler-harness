@@ -27,7 +27,7 @@ export interface SetupCtx {
   agent: { transform(cb: (editor: {
     list(): unknown[];
     get(id: string): unknown;
-    add(info: Record<string, unknown>): void;
+    update(id: string, update: (agent: Record<string, unknown>) => void): void;
   }) => void): Promise<unknown> };
   permission: { hook(name: "evaluate", cb: (e: EvaluateEvent) => void): Promise<unknown> };
   skill: { transform(cb: (editor: {
@@ -125,16 +125,17 @@ export async function setup(ctx: SetupCtx): Promise<() => void> {
         if (editor.get(agent.name)) return; // the user's own agent wins
         const c = (agent.config ?? {}) as Record<string, unknown>;
         const mode = c.mode === "primary" || c.mode === "all" ? c.mode : "subagent";
-        editor.add({
-          id: agent.name,
-          name: agent.name,
-          request: { settings: {}, headers: {}, body: {} },
-          mode,
-          hidden: false,
-          permissions: [],
-          ...(typeof agent.prompt === "string" ? { system: agent.prompt } : {}),
-          ...(typeof c.description === "string" ? { description: c.description } : {}),
-          ...(typeof c.color === "string" ? { color: c.color } : {}),
+        // The agent editor has no add(): update() creates the agent when the id
+        // is absent, so a registration is an edit of the default it materializes.
+        editor.update(agent.name, (a) => {
+          a.name = agent.name;
+          a.request = { settings: {}, headers: {}, body: {} };
+          a.mode = mode;
+          a.hidden = false;
+          a.permissions = [];
+          if (typeof agent.prompt === "string") a.system = agent.prompt;
+          if (typeof c.description === "string") a.description = c.description;
+          if (typeof c.color === "string") a.color = c.color;
         });
       });
     }

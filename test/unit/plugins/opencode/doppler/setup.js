@@ -14,7 +14,7 @@ import dopplerDefault, { setup } from "../../../../../plugins/opencode/doppler/d
 import { rootWith, withRoot } from "../../../../helpers/harness.js";
 
 // The host context, recorded: every registration lands in `captured`, every
-// editor add in `added`. event.subscribe returns an iterator that ends on
+// agent edit in `added`. event.subscribe returns an iterator that ends on
 // abort, so setup's void'd loop settles when cleanup runs.
 function mockCtx() {
   const captured = { toolBefore: null, evaluate: null, context: null, eventSubscribed: false };
@@ -25,7 +25,18 @@ function mockCtx() {
     added,
     existing,
     agent: {
-      transform: async (cb) => cb({ list: () => [], get: (id) => (existing.has(id) ? { id } : undefined), add: (i) => added.agents.push(i) }),
+      transform: async (cb) =>
+        cb({
+          list: () => [],
+          get: (id) => (existing.has(id) ? { id } : undefined),
+          // The host materializes a default agent for an unknown id, then runs
+          // the edit over that draft; the mock records the resulting agent.
+          update: (id, fn) => {
+            const agent = { id, name: id };
+            fn(agent);
+            added.agents.push(agent);
+          },
+        }),
     },
     permission: {
       hook: async (name, cb) => {
