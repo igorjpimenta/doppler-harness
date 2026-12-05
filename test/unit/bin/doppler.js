@@ -92,6 +92,12 @@ function run(m, args, { dopplerHome, env } = {}) {
       // dir: a "no opencode CLI" test that finds the developer's real one on
       // PATH would pass for the wrong reason.
       PATH: m.path,
+      // doppler resolves the config dir XDG-first, so a runner or developer
+      // machine that exports XDG_CONFIG_HOME sends every registration to the
+      // real user config while the test reads the machine's untouched one.
+      // Pinned to the machine; ...env comes last so the one test that
+      // exercises XDG can still override it.
+      XDG_CONFIG_HOME: path.join(m.home, ".config"),
       ...env,
     },
   });
@@ -360,7 +366,7 @@ esac
 
     const r = spawnSync(process.execPath, [path.join(pkg, "bin", "doppler.mjs"), "doctor"], {
       encoding: "utf8",
-      env: { ...process.env, HOME: m.home, PATH: m.path, DOPPLER_HOME: path.join(m.home, ".doppler") },
+      env: { ...process.env, HOME: m.home, PATH: m.path, DOPPLER_HOME: path.join(m.home, ".doppler"), XDG_CONFIG_HOME: path.join(m.home, ".config") },
     });
     assert.match(out(r), /ok {4}cli — .*pkg — \d+\.\d+\.\d+(-beta\.\d+)?$/m);
     assert.doesNotMatch(out(r), /on stable/);
@@ -788,7 +794,7 @@ test("plugin register names a missing loader rather than writing a dead entry", 
   try {
     r = spawnSync(process.execPath, [patchedBin, "plugin", "register", "opencode"], {
       encoding: "utf8",
-      env: { ...process.env, HOME: m.home, DOPPLER_HOME: path.join(m.home, ".doppler"), PATH: m.path },
+      env: { ...process.env, HOME: m.home, DOPPLER_HOME: path.join(m.home, ".doppler"), PATH: m.path, XDG_CONFIG_HOME: path.join(m.home, ".config") },
     });
   } finally {
     fs.rmSync(patchedBin, { force: true });
@@ -909,6 +915,7 @@ echo '{"plugin": ["file:///a/very/long/path/that/goes/on"], "agent": {"a long ke
         OPENCODE_BIN: truncating,
         DOPPLER_HOME: path.join(m.home, ".doppler"),
         PATH: m.path,
+        XDG_CONFIG_HOME: path.join(m.home, ".config"),
       },
     });
     const text = `${r.stdout}${r.stderr}`;

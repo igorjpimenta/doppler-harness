@@ -48,7 +48,11 @@ function npmStub(m, script) {
 function run(m, args, env = {}) {
   return spawnSync(process.execPath, [DOPPLER, ...args], {
     encoding: "utf8",
-    env: { ...process.env, HOME: m.home, OPENCODE_BIN: m.stub, DOPPLER_HOME: path.join(m.home, ".doppler"), PATH: m.path, ...env },
+    // XDG pinned to the machine: doppler resolves the config dir XDG-first,
+    // so a leaked XDG_CONFIG_HOME would write the real user config while
+    // registeredEntries reads the machine's. ...env stays last so a test can
+    // override it.
+    env: { ...process.env, HOME: m.home, OPENCODE_BIN: m.stub, DOPPLER_HOME: path.join(m.home, ".doppler"), PATH: m.path, XDG_CONFIG_HOME: path.join(m.home, ".config"), ...env },
   });
 }
 
