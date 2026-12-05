@@ -33,12 +33,9 @@
 # the last version that held it.
 #
 # Every tag gets an idempotent GitHub release with the npm link in its notes.
-# The core release also carries both install tarballs — version-named and the
-# versionless alias — because `releases/latest/download/…` resolves through
-# GitHub's latest marker against the asset NAME. That is why every adapter
-# release is marked `--prerelease` whatever its version carries: a
-# non-prerelease adapter release would take the marker off a core release that
-# holds the alias, and the flag-free install (install.sh, README) would 404.
+# A release is a note, not a distribution: npm is the install channel, so
+# there are no tarball assets to attach and the dist-tag is the versionless
+# pointer the notes link to.
 
 name: publish
 
@@ -49,7 +46,7 @@ on:
       - "doppler-opencode-[0-9]*"
 
 permissions:
-  contents: write   # create releases and upload the core's tarball assets
+  contents: write   # create releases
   id-token: write   # OIDC exchange with npm's trusted publishing
 
 jobs:
@@ -157,7 +154,7 @@ jobs:
           npm view "$PKG" dist-tags --json
           npm view "$PKG" versions --json
 
-      - name: Create GitHub release with the install tarballs
+      - name: Create GitHub release
         run: |
           set -euo pipefail
           TAG="$GITHUB_REF_NAME"
@@ -171,16 +168,6 @@ jobs:
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
               --title "$TAG" $PRERELEASE \
               --notes "npm: https://www.npmjs.com/package/${PKG_NAME}/v/${PKG_VERSION}"
-          # Both assets are the install contract: the version-named tarball is
-          # the flag-free, git-free install, and the alias is what the
-          # versionless releases/latest/download/… URL resolves by asset name.
-          # GitHub keeps serving the previous release's tarball when the alias
-          # is missing, so both upload on every run; --clobber keeps re-runs
-          # green.
-          npm pack
-          gh release upload "$TAG" "igorjpimenta-doppler-harness-${PKG_VERSION}.tgz" --clobber
-          cp "igorjpimenta-doppler-harness-${PKG_VERSION}.tgz" igorjpimenta-doppler-harness.tgz
-          gh release upload "$TAG" igorjpimenta-doppler-harness.tgz --clobber
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -288,12 +275,13 @@ jobs:
           TAG="$GITHUB_REF_NAME"
           PKG_NAME="$(node -p "require('./package.json').name")"
           PKG_VERSION="$(node -p "require('./package.json').version")"
-          # Always --prerelease: GitHub's latest marker must stay on a core
-          # release — the versionless install resolves through it and only
-          # core releases carry the alias tarball (see header).
+          PRERELEASE=""
+          case "${GITHUB_REF_NAME#doppler-opencode-}" in
+            *-* ) PRERELEASE="--prerelease" ;;
+          esac
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-              --title "$TAG" --prerelease \
+              --title "$TAG" $PRERELEASE \
               --notes "npm: https://www.npmjs.com/package/${PKG_NAME}/v/${PKG_VERSION}"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

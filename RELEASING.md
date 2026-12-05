@@ -1,7 +1,7 @@
 # Releasing
 
 CalVer, one tag per release, and a note per release. The tag is the contract —
-`npm install -g --install-links=true github:igorjpimenta/doppler-harness#<tag>`
+pushing it publishes, and `npm install -g @igorjpimenta/doppler-harness@<tag>`
 resolves to it — so the version has to be decided before the tag is cut, not
 after.
 
@@ -44,9 +44,6 @@ One repo, two npm packages, one engine:
 - **`@igorjpimenta/doppler-opencode`** (`plugins/opencode/doppler/`) — the host
   bridge: the entry, the loader, the engine self-update. Tag:
   `doppler-opencode-YYYY.M.D[-beta.N]`; `publish.yml` branches on that prefix.
-  Every adapter release is marked `--prerelease` on GitHub whatever its version
-  carries: the versionless install resolves through GitHub's `latest` marker,
-  and only core releases carry the alias tarball.
 
 Both packages carry the same date, and every release is cut as
 `YYYY.M.D-beta.N` — betas only until a version is promoted, never a bare
@@ -90,7 +87,8 @@ name the registry has never seen. Those two rules collide exactly once, when a
 reusing a version it has ever held, including one that was unpublished, so the
 number can never go back.
 
-The npm versions are the installable record. GitHub carries the stable releases.
+The npm versions are the installable record; a GitHub release is a note that
+points at them.
 
 Check a name against both before publishing: `npm view <pkg> time` lists
 tombstones that `npm view <pkg> versions` omits, and a tombstone is what makes
@@ -113,8 +111,8 @@ tombstones that `npm view <pkg> versions` omits, and a tombstone is what makes
 
    For a `-beta.N` the release is marked `--prerelease`: it renders the amber
    badge and keeps GitHub's `latest` marker on the newest stable, which is the
-   same answer npm's dist-tag gives, so `releases/latest/download/…` and
-   `npm i -g` cannot disagree about what "latest" means.
+   same answer npm's dist-tag gives, so the releases page and `npm i -g` cannot
+   disagree about what "latest" means.
 4. Two-package release: push the core tag first, wait for its publish job to go
    green, then push the adapter tag — the adapter declares a real range on the
    core, and a consumer installing it must be able to resolve that range.
@@ -125,28 +123,7 @@ tombstones that `npm view <pkg> versions` omits, and a tombstone is what makes
    --notes-file …` — CI's step is idempotent and keeps a release that already
    exists. The core job's test suite usually wins that race, so editing
    afterwards is the normal path.
-6. On the core line, CI attaches the tarballs itself: `npm pack` runs in the job
-   and both assets upload — the version-named one and the versionless alias.
-
-   **Not optional.** The version-named asset is the flag-free, git-free install,
-   and it is also what an install test has to exercise, since that is what the
-   flag-free reader gets. The alias asset is what makes the versionless
-   `releases/latest/download/igorjpimenta-doppler-harness.tgz` URL work — GitHub
-   resolves that URL against the asset NAME, so an alias-less release silently
-   keeps serving the previous release's tarball, and `doppler update` would then
-   offer a stale engine as the newest one. A release without the alias is
-   invisible to every default install. This is also why an adapter release must
-   never take GitHub's `latest` marker: it carries no alias, so it is always
-   marked `--prerelease`.
-
-   The git-URL install needs `--install-links=true` to work at all: npm defaults
-   `install-links` to `false`, so a global install from a git URL leaves a
-   package directory that is a symlink into npm's temporary cache pointing at a
-   clone npm has already deleted — `doppler` then vanishes from `PATH`. It is
-   npm's own default, unchanged across npm 8 through 11, and nothing in the
-   package can set it (npm/cli#6984).
-
-7. What that job then does on npm. It exchanges the run's OIDC id-token for a
+6. What that job then does on npm. It exchanges the run's OIDC id-token for a
    short-lived publish token through the trusted-publisher entry, so no machine
    ever holds npm credentials. This is what makes
    `npm install -g @igorjpimenta/doppler-harness` mean "the newest release"
@@ -200,7 +177,7 @@ with their conditions: *"measured against a real server: 104–254ms"*, not
 ### How to upgrade
 
 ```
-npm install -g --install-links=true github:igorjpimenta/doppler-harness#<version>
+npm install -g @igorjpimenta/doppler-harness@<version>
 doppler install opencode
 ```
 
@@ -218,9 +195,10 @@ say so in one line rather than leaving it out.
 ## Publishing
 
 Do not install-test from the git URL to check a release works. It builds a
-different artifact from the one a flag-free reader gets, and omitting the flag
+different artifact from the one a registry reader gets, and omitting the flag
 leaves a dangling link, so a test that appears to pass tells you nothing about
-the published package. Install the asset the release carries.
+the published package. Install from npm — `npm install -g
+@igorjpimenta/doppler-harness@<version>` — the package the publish job pushed.
 
 Publish at the moment the tag ships. Backfilling releases afterwards makes the
 releases page claim a dozen versions appeared on the day you got round to

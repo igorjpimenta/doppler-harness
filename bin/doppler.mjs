@@ -35,7 +35,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 
 import { insertElement, removeWhere, stringElements, topLevelValueSpan } from "./jsonc.mjs";
-import { isNewerRelease, newestInstallable, newerTag, parseTag, tagsFromLsRemote } from "./update-core.mjs";
+import { isNewerRelease, newestRelease, parseTag } from "./update-core.mjs";
 
 // PKG = where this CLI (and the engine payload) lives — dev checkout, global
 // npm install, or the ~/.doppler root itself. HOME = the personal root every
@@ -576,25 +576,12 @@ function uninstallOpencode() {
 
 // Where the engine comes from decides what "update" means. A personal root that
 // is a git clone IS the engine (bin/ runs from it), so the pull is the engine
-// update. A package install (release tarball or git URL, delivered by npm) is
-// read in place at a fixed path, so the pull does nothing and the engine only
-// moves when the package is replaced — which is what the rest of this command
-// does: resolve the newest installable release, compare, self-install.
-const REPO = process.env.DOPPLER_REPO || "https://github.com/igorjpimenta/doppler-harness.git";
-const webBase = REPO
-  .replace(/\.git$/, "")
-  .replace(/^git\+/, "")
-  .replace(/^git@github\.com:/, "https://github.com/");
-const assetUrl = (tag) => `${webBase}/releases/download/${tag}/igorjpimenta-doppler-harness-${tag}.tgz`;
-
-async function assetExists(url) {
-  try {
-    const r = await fetch(url, { method: "HEAD", signal: AbortSignal.timeout(15000) });
-    return r.ok;
-  } catch {
-    return false;
-  }
-}
+// update. A package install is read in place at a fixed path, so the pull does
+// nothing and the engine only moves when the package is replaced — which is
+// what the rest of this command does: resolve the newest release on the
+// registry, compare, self-install. The registry is the source of truth: what
+// `npm view` lists is what `npm install -g` can fetch, and an unpublished
+// version is gone from the list, so there is nothing to probe.
 
 // The engine to update is the one that is registered, not the one this file
 // runs from: a checkout running update has to report the installed engine's
@@ -657,34 +644,32 @@ async function update() {
     return;
   }
 
-  const probe = (t) => assetExists(assetUrl(t));
+  const pkg = packageJson().name;
   let tag = null;
   if (pinned && !parseTag(pinned)) {
-    console.log(`'${pinned}' is not a release tag (YYYY.M.D[-N]) — engine stays at ${installed}.`);
+    console.log(`'${pinned}' is not a release tag (YYYY.M.D[-beta.N]) — engine stays at ${installed}.`);
     return;
   }
   if (pinned) {
-    if (!(await probe(pinned))) {
-      console.log(`release ${pinned} has no tarball asset — nothing to install. Engine stays at ${installed}.`);
+    try {
+      sh(`npm view ${pkg}@${pinned} version`);
+    } catch {
+      console.log(`release ${pinned} is not on the registry — nothing to install. Engine stays at ${installed}.`);
       return;
     }
     tag = pinned;
   } else {
-    let tags;
+    let versions;
     try {
-      tags = tagsFromLsRemote(sh(`git ls-remote --tags --refs ${REPO}`));
+      versions = JSON.parse(sh(`npm view ${pkg} versions --json`));
     } catch (e) {
       console.log(`couldn't check for engine updates (${String(e.message).split("\n")[0]}) — engine stays at ${installed}.`);
       return;
     }
-    if (!tags.length) {
-      console.log(`no releases found at ${webBase} — engine stays at ${installed}.`);
-      return;
-    }
-    tag = await newestInstallable(tags, probe);
+    if (!Array.isArray(versions)) versions = versions == null ? [] : [versions];
+    tag = newestRelease(versions);
     if (!tag) {
-      const newest = tags.map((t) => parseTag(t)).filter(Boolean).sort(newerTag).pop();
-      console.log(`release ${newest.y}.${newest.m}.${newest.d} is tagged but has no tarball yet — engine stays at ${installed}.`);
+      console.log(`no releases found for ${pkg} on the registry — engine stays at ${installed}.`);
       return;
     }
   }
@@ -692,13 +677,13 @@ async function update() {
   if (!isNewerRelease(tag, installed) && !force) {
     console.log(`engine up to date (${installed}${parseTag(installed) && tag !== installed ? `; latest release is ${tag}` : ""}).`);
   } else {
-    const url = assetUrl(tag);
+    const spec = `${pkg}@${tag}`;
     console.log(`installing engine ${installed} → ${tag}`);
     try {
-      sh(`npm install -g ${url}`);
+      sh(`npm install -g ${spec}`);
     } catch (e) {
       console.log(`npm install failed (${String(e.message).split("\n")[0]}). Install by hand:`);
-      console.log(`  npm install -g ${url}`);
+      console.log(`  npm install -g ${spec}`);
       return;
     }
     // npm may repoint the global package directory on reinstall, breaking a
@@ -849,7 +834,7 @@ else if (fs.existsSync(BRIDGE)) ok("bridge file", BRIDGE);
 bad(
         "registered path resolves",
         "the installed package is a symlink npm deleted — it was installed from a git URL",
-        "reinstall with --install-links=true, or use the release tarball; see Quick start in README.md",
+        "reinstall with --install-links=true, or install from npm instead; see Quick start in README.md",
       );
       }
     } else {
