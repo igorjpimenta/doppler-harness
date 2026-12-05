@@ -29,18 +29,7 @@ explicitly — that tag holds the newest bridge beta. To pin, add a version —
 `npm install -g @igorjpimenta/doppler-harness@<version>` — or install
 straight from the source, which needs no registry at all.
 
-The versionless GitHub URL serves the newest release's tarball, the same way,
-and works where the registry does not:
-
-```bash
-npm install -g https://github.com/igorjpimenta/doppler-harness/releases/latest/download/igorjpimenta-doppler-harness.tgz
-npm install -g @igorjpimenta/doppler-opencode@beta
-doppler install opencode
-```
-
-To pin from source, name the release in the URL
-(`…/releases/download/<version>/igorjpimenta-doppler-harness-<version>.tgz`) or
-install from the git ref:
+To install from the source instead, use the git ref:
 
 ```bash
 npm install -g --install-links=true github:igorjpimenta/doppler-harness#<version>
@@ -62,13 +51,6 @@ command. Setting it once instead also works: `npm config set install-links true`
 `<version>` is substituted when a release is cut — a version only changes on the
 release that is for it, never in an ordinary change — so the current one is the
 tag on the [releases page](https://github.com/igorjpimenta/doppler-harness/releases).
-
-Every release also carries a tarball asset, which npm unpacks into a real
-directory and needs neither the flag nor `git`:
-
-```bash
-npm install -g https://github.com/igorjpimenta/doppler-harness/releases/download/<version>/igorjpimenta-doppler-harness-<version>.tgz
-```
 
 If `doppler` is missing from `PATH` after an install, this is why — and `doppler
 doctor` names the cause, but only from a clone or checkout, because a dangling
@@ -372,8 +354,8 @@ load plugins — the TUI's Bun and the desktop app's server, which is Node — a
 Node refuses to strip types for a file under `node_modules`, so the source cannot
 be what loads. `erasableSyntaxOnly` keeps the build a pure type-erasure: the
 `.js` is the same logic Bun was producing at load time, just ahead of time.
-`npm run prepare` builds on every install path, so a git or tarball install never
-sees a stale `dist/`.
+`npm run prepare` builds on every install path, so a git or registry install
+never sees a stale `dist/`.
 
 The installer and the config splicer are JavaScript, and that is not a
 preference. Node refuses to strip types for files under `node_modules`, so a

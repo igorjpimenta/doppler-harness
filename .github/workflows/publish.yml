@@ -1,61 +1,100 @@
-# Publishes a release to npm from the tag it names. A version the registry has
-# ever held is never reused: a live version is skipped so re-runs are green,
-# an unpublished tombstone fails hard — npm's rejection for those arrives only
-# AFTER the upload, which is why `time` (not `versions`) is the source of
-# truth.
+# Publish the release lines to npmjs.
 #
-# Auth is Trusted Publishing (OIDC): npm exchanges this job's id-token for a
-# short-lived publish token. Trusted-publisher entries exist on both packages
-# (repository igorjpimenta/doppler-harness, file publish.yml) and both have
-# published through this path — npm logs every exchange failure at verbose only
-# (npm/cli #9923), so publish runs --loglevel silly.
+# Two independent release lines, each a bare tag (no v prefix):
+#   - `<semver>`                  → @igorjpimenta/doppler-harness    (core engine)
+#   - `doppler-opencode-<semver>` → @igorjpimenta/doppler-opencode   (OpenCode bridge)
+#
+# A pushed tag is the release: it triggers this workflow, and the matching job
+# validates the tag, tests, publishes, and creates the GitHub release. There is
+# no dispatch and no backfill — a version is published the moment its tag ships,
+# which is the whole signal its date carries.
+#
+# Auth is Trusted Publishing (OIDC) on every line: npm exchanges this run's
+# id-token for a short-lived publish token scoped by the package's
+# trusted-publisher entry (repository igorjpimenta/doppler-harness, file
+# publish.yml). No stored token. The entry must exist on npmjs BEFORE the
+# first publish of each package or the exchange fails with `package not
+# found`, and a freshly created entry can take hours before the exchange
+# accepts it — re-run the job. npm logs every exchange failure at verbose
+# only (npm/cli #9923), so publish runs --loglevel silly.
 # NODE_AUTH_TOKEN is pinned empty on the publish steps: setup-node's
 # registry-url leaves an XXXXX placeholder in the job env, and a non-empty
 # token changes the failure from ENEEDAUTH into a PUT 404 that hides the
 # exchange entirely.
-# No step moves `latest` for a beta: a beta publishes under --tag beta and
-# `latest` holds the newest stable, taken natively by a stable publish. Until
-# the first stable exists, `latest` holds the last version that held it.
+#
+# Tombstone gate (all jobs): a version the registry has ever held is never
+# reusable. `npm view <pkg> time` lists tombstones that `versions` omits; a
+# live version is skipped so re-runs are green, an unpublished tombstone
+# fails hard — npm's own rejection for those arrives only AFTER the upload.
+#
+# dist-tags: a prerelease publishes under beta and a stable under latest, on
+# every line. Betas never move `latest`: it holds the newest stable, taken
+# natively by a stable publish, and until the first stable exists it holds
+# the last version that held it.
+#
+# Every tag gets an idempotent GitHub release with the npm link in its notes.
+# A release is a note, not a distribution: npm is the install channel, so
+# there are no tarball assets to attach and the dist-tag is the versionless
+# pointer the notes link to.
+
 name: publish
 
 on:
-  # A published GitHub Release is the human signal that a version is ready.
-  release:
-    types: [published]
-  # Backfilling a historical tag: workflow_dispatch with the tag as input.
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Tag to publish, e.g. 2026.10.16 or 2026.10.17-beta.1"
-        required: true
+  push:
+    tags:
+      - "[0-9]*"
+      - "doppler-opencode-[0-9]*"
 
 permissions:
-  contents: read
-  id-token: write
+  contents: write   # create releases
+  id-token: write   # OIDC exchange with npm's trusted publishing
 
 jobs:
-  publish:
-    # The adapter publishes under its own tag prefix; this job is the core.
-    if: ${{ !startsWith(inputs.tag || github.event.release.tag_name, 'doppler-opencode-') }}
+  core:
+    # The bridge publishes under its own tag prefix; this job is the core.
+    if: ${{ !startsWith(github.ref_name, 'doppler-opencode-') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag || github.event.release.tag_name }}
 
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
 
+      # npm >= 11.5.1 does the id-token exchange; node 22 bundles npm 10,
+      # which has no trusted publishing at all and would fail silently.
+      - name: Give npm the OIDC-capable CLI
+        run: npm install -g npm@latest && npm --version
+
       - name: Name this job what it is publishing
         id: meta
         run: |
           set -euo pipefail
-          TAG="${{ inputs.tag || github.event.release.tag_name }}"
+          TAG="$GITHUB_REF_NAME"
+          if ! printf '%s' "$TAG" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::tag $GITHUB_REF_NAME is not release pattern <semver>[-prerelease]"
+            exit 1
+          fi
           VERSION="$(node -p "require('./package.json').version")"
           if [ "$TAG" != "$VERSION" ]; then
             echo "::error::tag $TAG does not match package.json $VERSION — the tag is the contract; bump them together"
+            exit 1
+          fi
+          # npm normalizes zero-padded version components (2026.11.03 ->
+          # 2026.11.3), so a padded package.json would ship a version its own
+          # tag and consumers cannot address. Refuse the pad at the door.
+          norm() { printf '%s' "$1" | awk -F. '{printf "%d.%d.%d", $1, $2, $3}'; }
+          if [ "$(norm "${TAG%%-*}")" != "${TAG%%-*}" ]; then
+            echo "::error::version ${TAG%%-*} has zero-padded components; npm normalizes them (use $(norm "${TAG%%-*}"))"
+            exit 1
+          fi
+          # The version carries the UTC date of the cut: a release cut after
+          # 00:00 UTC must not ship yesterday's date.
+          TAG_DATE="$(norm "${TAG%%-*}" | tr . -)"
+          UTC_DATE="$(norm "$(date -u +%Y.%m.%d)" | tr . -)"
+          if [ "$TAG_DATE" != "$UTC_DATE" ]; then
+            echo "::error::tag date $TAG_DATE != UTC date $UTC_DATE — rename the version"
             exit 1
           fi
           # The dist-tag follows the version's role, never the calendar: a
@@ -93,10 +132,7 @@ jobs:
 
       - run: npm ci
 
-      # npm >= 11.5.1 does the id-token exchange; node 22 bundles npm 10,
-      # which has no trusted publishing at all and would fail silently.
-      - name: Give npm the OIDC-capable CLI
-        run: npm install -g npm@latest && npm --version
+      - run: npm test
 
       - name: Publish (trusted publishing; silly so a failed exchange is visible)
         if: steps.gate.outputs.skip != 'true'
@@ -118,41 +154,70 @@ jobs:
           npm view "$PKG" dist-tags --json
           npm view "$PKG" versions --json
 
+      - name: Create GitHub release
+        run: |
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
+          PKG_NAME="$(node -p "require('./package.json').name")"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          PRERELEASE=""
+          case "$TAG" in
+            *-* ) PRERELEASE="--prerelease" ;;
+          esac
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "$TAG" $PRERELEASE \
+              --notes "npm: https://www.npmjs.com/package/${PKG_NAME}/v/${PKG_VERSION}"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   # The host half of the engine, its own package and its own tag line:
   # doppler-opencode-<semver>. Release order matters — its dependency on the
   # core is a real npm range, so the core publishes first and this job's
   # `npm install` resolves it.
-  publish-opencode:
-    if: startsWith(inputs.tag || github.event.release.tag_name, 'doppler-opencode-')
+  opencode:
+    if: startsWith(github.ref_name, 'doppler-opencode-')
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: plugins/opencode/doppler
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag || github.event.release.tag_name }}
 
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
 
+      # npm >= 11.5.1 does the id-token exchange; node 22 bundles npm 10,
+      # which has no trusted publishing at all and would fail silently.
+      - name: Give npm the OIDC-capable CLI
+        run: npm install -g npm@latest && npm --version
+
       - name: Name this job what it is publishing
         id: meta
         run: |
           set -euo pipefail
-          # GITHUB_REF_NAME is the ref the dispatch ran from (main), not the
-          # input — the same expression the core job and the checkout use.
-          REF="${{ inputs.tag || github.event.release.tag_name }}"
-          TAG="${REF#doppler-opencode-}"
+          # GITHUB_REF_NAME is the tag that triggered this run.
+          TAG="${GITHUB_REF_NAME#doppler-opencode-}"
           if ! printf '%s' "$TAG" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-            echo "::error::${REF} is not doppler-opencode-<semver>"
+            echo "::error::${GITHUB_REF_NAME} is not doppler-opencode-<semver>"
             exit 1
           fi
           VERSION="$(node -p "require('./package.json').version")"
           if [ "$TAG" != "$VERSION" ]; then
             echo "::error::tag $TAG does not match package.json $VERSION — the tag is the contract; bump them together"
+            exit 1
+          fi
+          norm() { printf '%s' "$1" | awk -F. '{printf "%d.%d.%d", $1, $2, $3}'; }
+          if [ "$(norm "${TAG%%-*}")" != "${TAG%%-*}" ]; then
+            echo "::error::version ${TAG%%-*} has zero-padded components; npm normalizes them (use $(norm "${TAG%%-*}"))"
+            exit 1
+          fi
+          TAG_DATE="$(norm "${TAG%%-*}" | tr . -)"
+          UTC_DATE="$(norm "$(date -u +%Y.%m.%d)" | tr . -)"
+          if [ "$TAG_DATE" != "$UTC_DATE" ]; then
+            echo "::error::tag date $TAG_DATE != UTC date $UTC_DATE — rename the version"
             exit 1
           fi
           case "$VERSION" in
@@ -192,13 +257,31 @@ jobs:
         working-directory: .
       - run: npm run build
 
-      # npm >= 11.5.1 does the id-token exchange; node 22 bundles npm 10,
-      # which has no trusted publishing at all and would fail silently.
-      - name: Give npm the OIDC-capable CLI
-        run: npm install -g npm@latest && npm --version
+      # The suite loads the .ts sources directly, so no build artifact is
+      # under test — but an adapter tag is its own workflow run and must not
+      # publish code the core job never got to test.
+      - run: npm test
+        working-directory: .
 
       - name: Publish (trusted publishing; silly so a failed exchange is visible)
         if: steps.gate.outputs.skip != 'true'
         run: npm publish --provenance --tag "${{ steps.meta.outputs.dist-tag }}" --loglevel silly
         env:
           NODE_AUTH_TOKEN: ""
+
+      - name: Create GitHub release
+        run: |
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
+          PKG_NAME="$(node -p "require('./package.json').name")"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          PRERELEASE=""
+          case "${GITHUB_REF_NAME#doppler-opencode-}" in
+            *-* ) PRERELEASE="--prerelease" ;;
+          esac
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "$TAG" $PRERELEASE \
+              --notes "npm: https://www.npmjs.com/package/${PKG_NAME}/v/${PKG_VERSION}"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

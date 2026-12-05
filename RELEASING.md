@@ -1,15 +1,19 @@
 # Releasing
 
 CalVer, one tag per release, and a note per release. The tag is the contract —
-`npm install -g --install-links=true github:igorjpimenta/doppler-harness#<tag>`
+pushing it publishes, and `npm install -g @igorjpimenta/doppler-harness@<tag>`
 resolves to it — so the version has to be decided before the tag is cut, not
 after.
 
 ## Version
 
-`YYYY.M.D` in `package.json`, carrying **the merge date**. A PR that takes three
-weeks still gets the day it landed, because the tag is cut on the merge commit
-and that is the version anyone installs.
+`YYYY.M.D` in `package.json`, carrying **the UTC date the tag is pushed**. CI
+enforces it — the publish job refuses a tag whose date is not today's UTC date,
+because a release cut after 00:00 UTC must not ship yesterday's date. The date
+is the reader's signal for when a version appeared; backdating makes the
+releases page claim versions appeared on the day you got round to cutting them.
+So the bump, the merge, and the tag happen on one day: a PR that took three
+weeks is released under the day it was released, not the day it landed.
 
 `YYYY.M.D` is a stable release and the only one the versionless install ever
 serves. A second release on the same day appends `-beta.N`: `2026.10.16-beta.1`.
@@ -26,9 +30,10 @@ and files it *below* its base, which is why the bare form showed up on the tag
 page as if it were the older release; naming the lane removes the ambiguity
 instead of relying on the UI to resolve it.
 
-A `-beta.N` that turns out sound becomes the plain `YYYY.M.D` it was rehearsing
-— same date, no suffix, stable — and the tag that carried the beta keeps its
-place in history for anyone who pinned it.
+A `-beta.N` that turns out sound becomes a plain `YYYY.M.D` on the day it is
+promoted: the tag has to carry the day it is cut (see above), so a promotion
+gets its own date rather than the beta's — and the tag that carried the beta
+keeps its place in history for anyone who pinned it.
 
 ## Two packages
 
@@ -68,9 +73,10 @@ the entry must complete its first successful publish within 2 days of
 creation or it expires in a state that cannot be edited; delete it and create
 a new one.
 
-To cut an adapter release without a GitHub Release of its own:
-`gh workflow run publish -f tag=doppler-opencode-<version>` (the existing
-`workflow_dispatch` trigger carries the tag).
+Both lines release the same way — push the tag. `publish.yml` triggers on a
+pushed bare `<semver>` tag (core) or `doppler-opencode-<semver>` tag (bridge),
+and the matching job validates, tests, publishes, and creates the GitHub
+release. There is no dispatch and no backfill.
 
 ## Tag names and npm versions are not the same names
 
@@ -81,7 +87,8 @@ name the registry has never seen. Those two rules collide exactly once, when a
 reusing a version it has ever held, including one that was unpublished, so the
 number can never go back.
 
-The npm versions are the installable record. GitHub carries the stable releases.
+The npm versions are the installable record; a GitHub release is a note that
+points at them.
 
 Check a name against both before publishing: `npm view <pkg> time` lists
 tombstones that `npm view <pkg> versions` omits, and a tombstone is what makes
@@ -93,49 +100,38 @@ tombstones that `npm view <pkg> versions` omits, and a tombstone is what makes
 2. Open a release PR from `main`: bump `package.json`, update the version pins in
    `README.md` and `install.sh`, commit as `chore(release): <version> — <summary>`,
    and merge it like any other PR. `main` receives every change, including the
-   bump, only through a PR — never a direct push.
+   bump, only through a PR — never a direct push. The version's date is the day
+   this happens — the workflow refuses a tag dated any other day (see Version).
 3. Tag the release commit — `git tag <version> -m "<version> — <summary>"` —
-   and push the tag.
-4. `gh release create <version>` with the title and notes below. For a `-beta.N`,
-   add `--prerelease`: it renders the amber badge and keeps GitHub's `latest`
-   marker on the newest stable, which is the same answer npm's dist-tag gives,
-   so `releases/latest/download/…` and `npm i -g` cannot disagree about what
-   "latest" means.
-5. `npm pack`, then attach the tarball twice — once named for the version, once
-   under the stable alias — and upload both:
-   ```bash
-   gh release upload <version> <pkg>-<version>.tgz
-   cp <pkg>-<version>.tgz igorjpimenta-doppler-harness.tgz
-   gh release upload <version> igorjpimenta-doppler-harness.tgz
-   ```
+   and push the tag. The push is the release: it triggers
+   `.github/workflows/publish.yml`, and the matching job validates the tag
+   (release pattern, `package.json` match, no zero-padded components, today's
+   UTC date), runs the test suite, publishes to npm, and creates the GitHub
+   release with the tag as its title and the npm link as its notes.
 
-   **Not optional.** The version-named asset is the flag-free, git-free install,
-   and it is also what an install test has to exercise, since that is what the
-   flag-free reader gets. The alias asset is what makes the versionless
-   `releases/latest/download/igorjpimenta-doppler-harness.tgz` URL work — GitHub
-   resolves that URL against the asset NAME, so an alias-less release silently
-   keeps serving the previous release's tarball, and `doppler update` would then
-   offer a stale engine as the newest one. A release without the alias is
-   invisible to every default install.
-
-   The git-URL install needs `--install-links=true` to work at all: npm defaults
-   `install-links` to `false`, so a global install from a git URL leaves a
-   package directory that is a symlink into npm's temporary cache pointing at a
-   clone npm has already deleted — `doppler` then vanishes from `PATH`. It is
-   npm's own default, unchanged across npm 8 through 11, and nothing in the
-   package can set it (npm/cli#6984).
-
-6. Publish to npm — automatically, from CI. The release in step 4 fires
-   `.github/workflows/publish.yml`; an adapter release without its own
-   GitHub Release is dispatched by hand (see above). The job exchanges the
-   run's OIDC id-token for a short-lived publish token through the
-   trusted-publisher entry, so no machine ever holds npm credentials. This
-   is what makes `npm install -g @igorjpimenta/doppler-harness` mean "the
-   newest release" with no version in the command — npm's `latest` dist-tag
-   is the registry's answer to the question the alias asset answers on
-   GitHub, and it is native rather than maintained by hand. A version already
-   on the registry cannot be replaced, so a broken publish is fixed by
-   cutting the next release, never by re-publishing this one.
+   For a `-beta.N` the release is marked `--prerelease`: it renders the amber
+   badge and keeps GitHub's `latest` marker on the newest stable, which is the
+   same answer npm's dist-tag gives, so the releases page and `npm i -g` cannot
+   disagree about what "latest" means.
+4. Two-package release: push the core tag first, wait for its publish job to go
+   green, then push the adapter tag — the adapter declares a real range on the
+   core, and a consumer installing it must be able to resolve that range.
+5. Land the notes. CI creates the release with a placeholder title and notes;
+   edit them into the Title and Notes below. To have the real ones there from
+   the start, create the release yourself right after pushing the tag —
+   `gh release create <version> --verify-tag --title "<version> — <summary>"
+   --notes-file …` — CI's step is idempotent and keeps a release that already
+   exists. The core job's test suite usually wins that race, so editing
+   afterwards is the normal path.
+6. What that job then does on npm. It exchanges the run's OIDC id-token for a
+   short-lived publish token through the trusted-publisher entry, so no machine
+   ever holds npm credentials. This is what makes
+   `npm install -g @igorjpimenta/doppler-harness` mean "the newest release"
+   with no version in the command — npm's `latest` dist-tag is the registry's
+   answer to the question the alias asset answers on GitHub, and it is native
+   rather than maintained by hand. A version already on the registry cannot be
+   replaced, so a broken publish is fixed by cutting the next release, never by
+   re-publishing this one.
 
    The dist-tag follows the version's role, not the calendar: a plain dated
    release publishes to `latest`, and a `-beta.N` publishes under `--tag beta`,
@@ -181,7 +177,7 @@ with their conditions: *"measured against a real server: 104–254ms"*, not
 ### How to upgrade
 
 ```
-npm install -g --install-links=true github:igorjpimenta/doppler-harness#<version>
+npm install -g @igorjpimenta/doppler-harness@<version>
 doppler install opencode
 ```
 
@@ -199,9 +195,10 @@ say so in one line rather than leaving it out.
 ## Publishing
 
 Do not install-test from the git URL to check a release works. It builds a
-different artifact from the one a flag-free reader gets, and omitting the flag
+different artifact from the one a registry reader gets, and omitting the flag
 leaves a dangling link, so a test that appears to pass tells you nothing about
-the published package. Install the asset you just uploaded.
+the published package. Install from npm — `npm install -g
+@igorjpimenta/doppler-harness@<version>` — the package the publish job pushed.
 
 Publish at the moment the tag ships. Backfilling releases afterwards makes the
 releases page claim a dozen versions appeared on the day you got round to

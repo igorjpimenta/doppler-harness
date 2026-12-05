@@ -8,10 +8,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   isNewerRelease,
-  newestInstallable,
+  newestRelease,
   newerTag,
   parseTag,
-  tagsFromLsRemote,
 } from "../../../bin/update-core.mjs";
 
 test("parseTag accepts stable, -beta.N, and the legacy bare -N", () => {
@@ -60,28 +59,16 @@ test("the upgrade decision: stables only, with promotion off a pre-release", () 
   assert.equal(isNewerRelease("main", "2026.10.15"), false);
 });
 
-test("tagsFromLsRemote peels ref prefixes and annotated-tag suffixes", () => {
-  const out = [
-    "abc123\trefs/tags/2026.10.14",
-    "def456\trefs/tags/2026.10.14^{}",
-    "789\trefs/heads/main",
-  ].join("\n");
-  assert.deepEqual(tagsFromLsRemote(out), ["2026.10.14", "2026.10.14"]);
+test("newestRelease takes the newest published version, skipping what is not a release", () => {
+  // Lexical order would pick "2026.10.8" over "2026.10.14"; unparseable
+  // entries are not releases of this project and drop out.
+  assert.equal(newestRelease(["2026.10.8", "2026.10.14", "2026.10.11", "not-a-version"]), "2026.10.14");
+  // The stable of a day outranks its own betas, as on the tag list.
+  assert.equal(newestRelease(["2026.10.14-beta.2", "2026.10.14"]), "2026.10.14");
+  assert.equal(newestRelease(["2026.10.14-beta.2", "2026.10.14-beta.1"]), "2026.10.14-beta.2");
 });
 
-test("newestInstallable walks newest-first and skips tags without assets", async () => {
-  const tags = ["2026.10.8", "2026.10.14", "2026.10.11", "not-a-tag"];
-  const probed = [];
-  const probe = (t) => {
-    probed.push(t);
-    return t === "2026.10.11"; // newest two have no tarball
-  };
-  assert.equal(await newestInstallable(tags, probe), "2026.10.11");
-  assert.deepEqual(probed, ["2026.10.14", "2026.10.11"], "older tags are not probed after a hit");
-});
-
-test("newestInstallable returns null when no tag has an asset", async () => {
-  const tags = ["2026.10.15", "2026.10.14"];
-  const probe = () => false;
-  assert.equal(await newestInstallable(tags, probe), null);
+test("newestRelease returns null when the registry carries no releases", () => {
+  assert.equal(newestRelease([]), null);
+  assert.equal(newestRelease(["not-a-version", "also-not"]), null);
 });

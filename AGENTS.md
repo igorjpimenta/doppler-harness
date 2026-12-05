@@ -187,8 +187,8 @@ were checked by running rather than by reading.
 
 - Commits: Angular convention **with scopes** — `feat(opencode):`,
   `fix(bridge):`, `chore(release):`, `docs(readme):`.
-  - Versioning: CalVer `YYYY.M.D` in `package.json`; same-day re-releases append
-    `-N`.
+  - Versioning: CalVer `YYYY.M.D` in `package.json`, dated the day the tag is
+    pushed; same-day re-releases append `-beta.N`.
   - TypeScript for the bridge, built to `dist/doppler.js` by `npm run build`;
     `npm run prepare` builds on every install path. The `.ts` is the checked
     source and is never loaded; the `.js` is what runs, because plugins load

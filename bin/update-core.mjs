@@ -22,7 +22,7 @@ export function parseTag(s) {
 // and GitHub's tag listing inherits that reading; here the two agree, because
 // the flag and the version string now say the same thing.
 //
-// This orders the newest-installable walk only. The upgrade decision is
+// This orders the newest-release walk only. The upgrade decision is
 // isNewerRelease, which is stricter: it refuses pre-releases and promotes off
 // one.
 export function newerTag(a, b) {
@@ -50,27 +50,12 @@ export function isNewerRelease(latest, installed) {
   return a.y * 10000 + a.m * 100 + a.d > b.y * 10000 + b.m * 100 + b.d;
 }
 
-// `git ls-remote --tags` lines to tag names: peels the ref prefix and the "^{}"
-// peeled-tag suffix so annotated tags count once, not twice.
-export function tagsFromLsRemote(out) {
-  const tags = [];
-  for (const line of String(out).split("\n")) {
-    const ref = line.split("\t")[1];
-    if (!ref || !ref.startsWith("refs/tags/")) continue;
-    tags.push(ref.slice("refs/tags/".length).replace(/\^\{\}$/, ""));
-  }
-  return tags;
-}
-
-// Newest installable release: walk tags newest-first and take the first whose
-// asset actually exists. A tag without a release tarball is real but not
-// installable, and skipping it silently is what makes "tagged, release pending"
-// the honest report instead of a failed install.
-export async function newestInstallable(tags, probe) {
-  const parsed = tags.map((t) => ({ t, p: parseTag(t) })).filter((x) => x.p);
+// Newest release the registry carries: published versions are the installable
+// set — an unpublished one is gone from `versions` — so ordering them and
+// taking the top is the whole walk. Anything parseTag does not recognise is
+// not a release of this project and drops out.
+export function newestRelease(versions) {
+  const parsed = versions.map((v) => ({ v, p: parseTag(v) })).filter((x) => x.p);
   parsed.sort((a, b) => -newerTag(a.p, b.p));
-  for (const { t } of parsed) {
-    if (await probe(t)) return t;
-  }
-  return null;
+  return parsed[0]?.v ?? null;
 }

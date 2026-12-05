@@ -49,14 +49,9 @@ newest release:
   npm install -g @igorjpimenta/doppler-harness
   doppler install opencode
 
-Prefer a source install? Every release also carries a tarball asset, which
-needs neither git nor the registry. This versionless URL is that release:
+To pin a release, name the version:
 
-  npm install -g https://github.com/igorjpimenta/doppler-harness/releases/latest/download/igorjpimenta-doppler-harness.tgz
-
-To pin a release, name it in the URL:
-
-  npm install -g https://github.com/igorjpimenta/doppler-harness/releases/download/<version>/igorjpimenta-doppler-harness-<version>.tgz
+  npm install -g @igorjpimenta/doppler-harness@<version>
 
 Docs: https://github.com/igorjpimenta/doppler-harness
 EOF
