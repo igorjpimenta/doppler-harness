@@ -132,6 +132,13 @@ jobs:
 
       - run: npm ci
 
+      # The suite runs against the built bridge: index.js re-exports dist/
+      # and the loader tests import dist directly, while the root build
+      # spans src only — a fresh checkout arrives with nothing built. This
+      # is the same adapter build the opencode job runs.
+      - run: npm run build
+        working-directory: plugins/opencode/doppler
+
       - run: npm test
 
       - name: Publish (trusted publishing; silly so a failed exchange is visible)
@@ -257,9 +264,10 @@ jobs:
         working-directory: .
       - run: npm run build
 
-      # The suite loads the .ts sources directly, so no build artifact is
-      # under test — but an adapter tag is its own workflow run and must not
-      # publish code the core job never got to test.
+      # An adapter tag is its own workflow run and must not publish code its
+      # own run never tested. The suite imports the built bridge (index.js
+      # re-exports dist/, the loader tests import dist directly), so the
+      # build above is exactly what these tests exercise.
       - run: npm test
         working-directory: .
 
