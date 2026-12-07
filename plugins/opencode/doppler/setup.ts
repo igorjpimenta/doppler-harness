@@ -113,6 +113,30 @@ export function agentModel(
   return { providerID: match[1], id: match[2], ...(pinned ? { variant: pinned } : {}) };
 }
 
+// `tools:` becomes a permission map at parse time (deny for every tool not
+// listed), and an explicit permission block lands in the same map. The v2
+// draft carries a ruleset instead: a string value is a catch-all rule, an
+// object value is per-pattern. `bash` is emitted as `shell` too because the
+// host may name the shell tool either way.
+export function permissionRuleset(
+  raw: unknown
+): Array<{ action: string; resource: string; effect: "allow" | "deny" | "ask" }> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+  const out: Array<{ action: string; resource: string; effect: "allow" | "deny" | "ask" }> = [];
+  const add = (action: string, resource: string, effect: unknown) => {
+    if (effect !== "allow" && effect !== "deny" && effect !== "ask") return;
+    out.push({ action, resource, effect });
+    if (action === "bash") out.push({ action: "shell", resource, effect });
+  };
+  for (const [action, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value === "string") add(action, "*", value);
+    else if (value && typeof value === "object" && !Array.isArray(value)) {
+      for (const [resource, effect] of Object.entries(value as Record<string, unknown>)) add(action, resource, effect);
+    }
+  }
+  return out;
+}
+
 export async function setup(ctx: SetupCtx): Promise<() => void> {
   try {
     const roots = [paths().skills, ...overlaySkillRoots()].filter(hasEntries);
@@ -147,7 +171,7 @@ export async function setup(ctx: SetupCtx): Promise<() => void> {
           a.request = { settings: {}, headers: {}, body: {} };
           a.mode = mode;
           a.hidden = false;
-          a.permissions = [];
+          a.permissions = permissionRuleset(c.permission);
           if (model) a.model = model;
           if (typeof agent.prompt === "string") a.system = agent.prompt;
           if (typeof c.description === "string") a.description = c.description;

@@ -192,6 +192,28 @@ test("an agent's model is decoded from provider/model#variant", async () => {
   }
 });
 
+test("a tools list becomes deny rules on the v2 draft", async () => {
+  const agentMd = `---
+tools: [Read, Grep]
+---
+Read-only.
+`;
+  await withRoot({}, async (home) => {
+    fs.writeFileSync(path.join(home, "agents", "reader.md"), agentMd);
+    const ctx = mockCtx();
+    await setup(ctx);
+    const rules = ctx.added.agents[0].permissions;
+    const denies = (action) => rules.some((r) => r.action === action && r.resource === "*" && r.effect === "deny");
+    assert.equal(denies("edit"), true, "edit denied");
+    assert.equal(denies("write"), true, "write denied");
+    assert.equal(denies("bash"), true, "bash denied");
+    assert.equal(denies("shell"), true, "shell spelling denied too");
+    assert.equal(denies("task"), true, "subagent spawn denied");
+    assert.equal(denies("read"), false, "read allowed");
+    assert.equal(denies("grep"), false, "grep allowed");
+  });
+});
+
 test("the root AGENTS.md is appended to every request when the user has none", async () => {
   await withRoot({ agentsMd: "Personal standing instructions." }, async () => {
     const ctx = mockCtx();
