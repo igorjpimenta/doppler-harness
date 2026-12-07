@@ -154,6 +154,7 @@ test("personal agents are added with system prompts", async () => {
   const agentMd = `---
 description: Reviews diffs
 mode: subagent
+model: opencode-go/muse-spark-1.3-contributor
 ---
 Review the diff carefully.
 `;
@@ -169,7 +170,26 @@ Review the diff carefully.
     assert.equal(a.description, "Reviews diffs");
     assert.equal(a.mode, "subagent");
     assert.deepEqual(a.permissions, []);
+    assert.deepEqual(a.model, { providerID: "opencode-go", id: "muse-spark-1.3-contributor" });
   });
+});
+
+test("an agent's model is decoded from provider/model#variant", async () => {
+  const cases = [
+    ["opencode-go/deepseek-v4.1-flash", null, { providerID: "opencode-go", id: "deepseek-v4.1-flash" }],
+    ["opencode-go/deepseek-v4.1-flash#high", null, { providerID: "opencode-go", id: "deepseek-v4.1-flash", variant: "high" }],
+    ["opencode-go/glm-5.3-flash", "low", { providerID: "opencode-go", id: "glm-5.3-flash", variant: "low" }],
+    ["not-a-model", null, undefined],
+  ];
+  for (const [model, variant, expected] of cases) {
+    const lines = [`model: ${model}`, ...(variant ? [`variant: ${variant}`] : [])];
+    await withRoot({}, async (home) => {
+      fs.writeFileSync(path.join(home, "agents", "pinned.md"), `---\n${lines.join("\n")}\n---\nBody.\n`);
+      const ctx = mockCtx();
+      await setup(ctx);
+      assert.deepEqual(ctx.added.agents[0].model, expected, model);
+    });
+  }
 });
 
 test("the root AGENTS.md is appended to every request when the user has none", async () => {
