@@ -192,7 +192,7 @@ test("an agent's model is decoded from provider/model#variant", async () => {
   }
 });
 
-test("a tools list becomes deny rules on the v2 draft", async () => {
+test("a tools list becomes deny rules on the current draft", async () => {
   const agentMd = `---
 tools: [Read, Grep]
 ---

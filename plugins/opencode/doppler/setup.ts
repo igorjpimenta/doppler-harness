@@ -114,7 +114,7 @@ export function agentModel(
 }
 
 // `tools:` becomes a permission map at parse time (deny for every tool not
-// listed), and an explicit permission block lands in the same map. The v2
+// listed), and an explicit permission block lands in the same map. The current
 // draft carries a ruleset instead: a string value is a catch-all rule, an
 // object value is per-pattern. `bash` is emitted as `shell` too because the
 // host may name the shell tool either way.
