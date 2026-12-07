@@ -99,6 +99,20 @@ export function permissionEffects(): Array<{ action: string; resource: string; e
   return out;
 }
 
+// Frontmatter writes the short "provider/model#variant" form: the agent draft
+// carries the decoded ref. A model that is not applied here is silently
+// replaced by the host default, so a pinned agent would run on the wrong model.
+export function agentModel(
+  raw: unknown,
+  variant: unknown
+): { providerID: string; id: string; variant?: string } | null {
+  if (typeof raw !== "string") return null;
+  const match = /^([^/#]+)\/([^#]+)(?:#([^#]+))?$/.exec(raw.trim());
+  if (!match) return null;
+  const pinned = typeof variant === "string" && variant ? variant : match[3];
+  return { providerID: match[1], id: match[2], ...(pinned ? { variant: pinned } : {}) };
+}
+
 export async function setup(ctx: SetupCtx): Promise<() => void> {
   try {
     const roots = [paths().skills, ...overlaySkillRoots()].filter(hasEntries);
@@ -125,6 +139,7 @@ export async function setup(ctx: SetupCtx): Promise<() => void> {
         if (editor.get(agent.name)) return; // the user's own agent wins
         const c = (agent.config ?? {}) as Record<string, unknown>;
         const mode = c.mode === "primary" || c.mode === "all" ? c.mode : "subagent";
+        const model = agentModel(c.model, c.variant);
         // The agent editor has no add(): update() creates the agent when the id
         // is absent, so a registration is an edit of the default it materializes.
         editor.update(agent.name, (a) => {
@@ -133,6 +148,7 @@ export async function setup(ctx: SetupCtx): Promise<() => void> {
           a.mode = mode;
           a.hidden = false;
           a.permissions = [];
+          if (model) a.model = model;
           if (typeof agent.prompt === "string") a.system = agent.prompt;
           if (typeof c.description === "string") a.description = c.description;
           if (typeof c.color === "string") a.color = c.color;
