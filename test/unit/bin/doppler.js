@@ -59,7 +59,10 @@ for (let i = 0; i < raw.length; i += 1) {
   if (c === "/" && raw[i + 1] === "/") { while (i < raw.length && raw[i] !== String.fromCharCode(10)) i += 1; out += String.fromCharCode(10); continue; }
   out += c;
 }
-console.log(JSON.stringify({ plugin: JSON.parse(out).plugin ?? [], plugin_origins: [] }));
+// Both keys are echoed: doctor accepts either registration shape in the CLI's
+// answer, and a stub that hid one would fail an install that is in fact fine.
+const parsed = JSON.parse(out);
+console.log(JSON.stringify({ plugin: parsed.plugin ?? [], plugins: parsed.plugins ?? [], plugin_origins: [] }));
 '
 `);
   fs.chmodSync(stub, 0o755);
@@ -316,6 +319,62 @@ test("doctor passes after a real install", () => {
     const r = run(m, ["doctor"]);
     assert.equal(r.status, 0, out(r));
     assert.match(out(r), /All checks passed/);
+  } finally {
+    fs.rmSync(m.home, { recursive: true, force: true });
+  }
+});
+
+test("a config with only the plugins entry passes doctor", () => {
+  // The host rejects file:// entries outright ("configured plugin path must
+  // be a directory"), so a current install's config legitimately carries the
+  // directory entry and nothing else. Doctor used to call that a failed
+  // registration and point at `doppler install` — a fix that would write a
+  // shape the host refuses to load.
+  const m = machine();
+  try {
+    run(m, ["install", "opencode"]);
+    const p = path.join(m.cfgDir, "opencode.json");
+    const cfg = JSON.parse(fs.readFileSync(p, "utf8"));
+    delete cfg.plugin;
+    fs.writeFileSync(p, JSON.stringify(cfg, null, 2));
+
+    const r = run(m, ["doctor"]);
+    assert.equal(r.status, 0, out(r));
+    assert.match(out(r), /All checks passed/);
+    assert.doesNotMatch(out(r), /FAIL/);
+    assert.match(out(r), /ok\s+legacy entry\b/);
+    assert.match(out(r), /ok\s+opencode loads the bridge/);
+  } finally {
+    fs.rmSync(m.home, { recursive: true, force: true });
+  }
+});
+
+test("doctor reads the CLI's document-shaped debug config", () => {
+  // The real CLI answers `debug config` with a list of config documents, each
+  // carrying its own info.plugins — not the flat object older versions echoed.
+  const m = machine();
+  const docs = path.join(m.home, "opencode-documents");
+  try {
+    run(m, ["install", "opencode"]);
+    const p = path.join(m.cfgDir, "opencode.json");
+    const cfg = JSON.parse(fs.readFileSync(p, "utf8"));
+    delete cfg.plugin;
+    fs.writeFileSync(p, JSON.stringify(cfg, null, 2));
+    const entry = path.join(ROOT, "plugins", "opencode", "doppler");
+    fs.writeFileSync(
+      docs,
+      `#!/bin/sh
+exec node -e '
+console.log(JSON.stringify([{ type: "document", path: ${JSON.stringify(p)}, info: { plugins: [${JSON.stringify(entry)}] } }]));
+'
+`,
+    );
+    fs.chmodSync(docs, 0o755);
+
+    const r = run(m, ["doctor"], { env: { OPENCODE_BIN: docs } });
+    assert.equal(r.status, 0, out(r));
+    assert.match(out(r), /All checks passed/);
+    assert.match(out(r), /ok\s+opencode loads the bridge/);
   } finally {
     fs.rmSync(m.home, { recursive: true, force: true });
   }

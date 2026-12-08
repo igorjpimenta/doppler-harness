@@ -819,6 +819,20 @@ else if (fs.existsSync(BRIDGE)) ok("bridge file", BRIDGE);
     }
   }
 
+  // The plugins entry is computed first: the legacy check below has to know
+  // whether the default registration exists before it can call the legacy
+  // shape's absence a problem.
+  const pluginEntries = stringElements(readConfig(cfg), topLevelValueSpan(readConfig(cfg), "plugins"));
+  const pluginLiteral = pluginEntries.find((e) => isPluginEntry(e));
+  let pluginRegistered = null;
+  if (pluginLiteral) {
+    try {
+      pluginRegistered = JSON.parse(pluginLiteral);
+    } catch {
+      pluginRegistered = null;
+    }
+  }
+
   if (registered) {
     if (registered === BRIDGE) ok("legacy entry registered", registered);
     else bad("legacy entry path is stale", `points at ${registered}, not ${BRIDGE}`, "doppler install opencode");
@@ -847,22 +861,18 @@ bad(
     if (registered.includes(`${path.sep}node_modules${path.sep}`)) {
       warn("registered path is inside node_modules", "npm can repoint that on reinstall; re-run doppler install opencode if it goes missing");
     }
+  } else if (pluginRegistered === PLUGIN_ENTRY) {
+    // The host rejects file URLs outright — "configured plugin path must be a
+    // directory" — so the directory entry IS the registration: a config without
+    // the legacy shape is the normal state, not a failed install — and `doppler
+    // install` would "fix" it by writing a shape the host refuses to load.
+    ok("legacy entry", "absent — the plugins entry is the registration");
   } else {
     bad("legacy entry registered", `no legacy file URL in the plugin key of ${cfg}`, "doppler install opencode");
   }
 
   // The plugins entry fails independently: a config can be correct for the
   // legacy key and missing the default's key entirely.
-  const pluginEntries = stringElements(readConfig(cfg), topLevelValueSpan(readConfig(cfg), "plugins"));
-  const pluginLiteral = pluginEntries.find((e) => isPluginEntry(e));
-  let pluginRegistered = null;
-  if (pluginLiteral) {
-    try {
-      pluginRegistered = JSON.parse(pluginLiteral);
-    } catch {
-      pluginRegistered = null;
-    }
-  }
   if (pluginRegistered) {
     if (pluginRegistered === PLUGIN_ENTRY) ok("registered (plugins entry)", pluginRegistered);
     else bad("plugins entry path is stale", `points at ${pluginRegistered}, not ${PLUGIN_ENTRY}`, "doppler install opencode");
@@ -887,17 +897,30 @@ bad(
     if (!oc) {
       bad("opencode CLI", "not found", "install it, or set OPENCODE_BIN");
     } else {
-      const fileEntries = stringElements(readConfig(cfg), topLevelValueSpan(readConfig(cfg), "plugin"))
-        .some((e) => {
-          try { return path.resolve(fileURLToPath(JSON.parse(e))) === registered; } catch { return false; }
-        });
+      // Either shape counts as present in the file: the legacy file URL or the
+      // directory entry — a config may carry only one of them, and a current
+      // host only accepts the second.
+      const fileEntries =
+        stringElements(readConfig(cfg), topLevelValueSpan(readConfig(cfg), "plugin"))
+          .some((e) => {
+            try { return path.resolve(fileURLToPath(JSON.parse(e))) === registered; } catch { return false; }
+          }) || pluginRegistered === PLUGIN_ENTRY;
       const run = spawnSync(oc, ["debug", "config"], { encoding: "utf8", timeout: 30_000 });
       let cliLoaded = null;
       if (run.status === 0 && typeof run.stdout === "string") {
         try {
-          cliLoaded = (JSON.parse(run.stdout).plugin ?? []).some((p) => {
-            try { return path.resolve(fileURLToPath(String(p))) === registered; } catch { return false; }
-          });
+          // Two answer shapes have shipped: a flat object carrying the plugin
+          // arrays, and the current list of config documents (each with its own
+          // info.plugins / info.plugin). An entry matches as a file URL against
+          // the legacy path, or as a plain directory path against the package.
+          const doc = JSON.parse(run.stdout);
+          const lists = Array.isArray(doc)
+            ? doc.flatMap((d) => [d?.info?.plugins, d?.info?.plugin]).filter(Array.isArray)
+            : [doc?.plugin, doc?.plugins].filter(Array.isArray);
+          cliLoaded = lists.some((list) => list.some((p) => {
+            try { return path.resolve(fileURLToPath(String(p))) === registered; }
+            catch { return path.resolve(String(p)) === PLUGIN_ENTRY; }
+          }));
         } catch {
           cliLoaded = null;
         }
