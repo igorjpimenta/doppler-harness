@@ -1,19 +1,11 @@
 // doppler → OpenCode plugin loader. Engine-owned: read in place, never copied.
-//
-// It exists because OpenCode builds its plugin list before any plugin runs, so
-// the bridge cannot register one from its config hook — the only ways in are the
-// config file's `plugin` array and the plugin directories, neither of which the
-// personal root can occupy without a copy. So this is the registered entry: one
-// line in the user's config, pointing here, and it discovers the personal root's
-// plugins at load time. New and edited plugin files are live on the next reload
-// with no re-install — the same "read in place" property everything else in the
-// root has. (A reload rebuilds the instance and re-runs this loader; the
-// per-file stamp below is what makes that re-run execute the edited file
-// instead of the ESM cache's copy of it.)
-//
-// It ships no plugin of its own. What it loads is the user's, in filename order,
-// and what it does about a broken one is carry on: a personal root that has one
-// bad plugin is a session that should still work, not one that refuses to start.
+// The host builds its plugin list before any plugin runs, so the personal
+// root's plugins cannot register themselves — this entry discovers them at
+// load time, in filename order, and a broken one never stops the session.
+// Legacy (v1) hosts call the bare-function export and get a hooks object;
+// the current host reaches the same discovery through setup(), which
+// translates the legacy hook vocabulary onto its domains — anything without
+// a counterpart is reported, never silently dropped.
 
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -424,3 +416,323 @@ export const DopplerPluginLoader: Plugin = async (input: PluginInput) => {
 };
 
 export default DopplerPluginLoader;
+
+// The host registration: the same discovery, registered on the domains that
+// own each operation.
+export interface LoaderCtx {
+  location: { directory: string; project?: { id: string; directory: string; canonical: string } | null };
+  skill: { transform(cb: (editor: { add(skill: unknown): void }) => void): Promise<unknown> };
+  session: {
+    hook(name: string, cb: (event: never) => void | Promise<void>): Promise<unknown>;
+    switchAgent(input: { sessionID: string; agent: string }): Promise<unknown>;
+    switchModel(input: { sessionID: string; model: { providerID: string; id: string } }): Promise<unknown>;
+    prompt(input: { sessionID: string; text: string }): Promise<unknown>;
+    move(input: { sessionID: string; directory: string }): Promise<unknown>;
+  };
+  tool: { hook(name: string, cb: (event: never) => void | Promise<void>): Promise<unknown> };
+  permission: { hook(name: string, cb: (event: never) => void | Promise<void>): Promise<unknown> };
+  shell: { hook(name: string, cb: (event: never) => void | Promise<void>): Promise<unknown> };
+  event: { subscribe(options?: { types?: string[]; signal?: AbortSignal }): AsyncIterable<{ type: string; data?: Record<string, unknown> }> };
+}
+
+// Legacy hook names this registration serves; anything else (including the
+// object-shaped tool/auth/provider maps) is reported as unsupported.
+const LEGACY_HOOKS = new Set([
+  "event",
+  "tool.execute.before",
+  "tool.execute.after",
+  "chat.message",
+  "chat.params",
+  "chat.headers",
+  "shell.env",
+  "permission.ask",
+  "experimental.chat.messages.transform",
+  "experimental.chat.system.transform",
+]);
+
+// A host event → the legacy event shapes personal plugins read. A host type
+// with no legacy counterpart passes through untranslated, so a legacy
+// plugin's own type check never matches — the legacy host's "unknown event"
+// behavior.
+export function toLegacyEvent(event: { type: string; data?: Record<string, unknown> }): Array<{
+  type: string;
+  properties: Record<string, unknown>;
+}> {
+  const data = (event?.data ?? {}) as Record<string, any>;
+  switch (event?.type) {
+    case "session.step.ended":
+      return [
+        {
+          type: "message.updated",
+          properties: {
+            info: {
+              id: data.assistantMessageID,
+              sessionID: data.sessionID,
+              role: "assistant",
+              finish: data.finish ?? null,
+              tokens: data.tokens ?? null,
+              cost: data.cost,
+            },
+          },
+        },
+      ];
+    case "session.message.content.updated": {
+      const parts = (Array.isArray(data.content) ? data.content : Array.isArray(data.parts) ? data.parts : []);
+      return parts
+        .filter((p) => p?.type === "text" && typeof p.text === "string")
+        .map((p) => ({
+          type: "message.part.updated",
+          properties: { part: { type: "text", messageID: data.messageID, sessionID: data.sessionID, text: p.text } },
+        }));
+    }
+    case "session.created":
+      return [
+        {
+          type: "session.created",
+          properties: {
+            info: {
+              id: data.sessionID,
+              directory: data.location?.directory ?? null,
+              parentID: data.parentID ?? null,
+            },
+          },
+        },
+      ];
+    case "session.idle":
+      return [{ type: "session.idle", properties: { sessionID: data.sessionID } }];
+    default:
+      return [{ type: event?.type, properties: { ...data } }];
+  }
+}
+
+// The legacy client surface personal plugins call, standing on the host's
+// domain methods. What the context does not carry degrades to a no-op or a
+// throw — never invented. Exposed for the loader's own tests.
+export function legacyClient(ctx: LoaderCtx) {
+  return {
+    app: { log: async () => {} },
+    tui: { showToast: async () => {} },
+    session: {
+      promptAsync: async (req: { path?: { id?: string }; body?: { parts?: Array<{ type: string; text?: string }>; agent?: string; model?: { providerID?: string; modelID?: string; id?: string } } }) => {
+        const sessionID = req?.path?.id;
+        if (!sessionID) throw new Error("promptAsync requires path.id");
+        if (req.body?.agent) await ctx.session.switchAgent({ sessionID, agent: req.body.agent });
+        if (req.body?.model)
+          await ctx.session.switchModel({
+            sessionID,
+            model: { providerID: req.body.model.providerID ?? "", id: req.body.model.id ?? req.body.model.modelID ?? "" },
+          });
+        const text = (req.body?.parts ?? [])
+          .filter((p) => p?.type === "text" && typeof p.text === "string")
+          .map((p) => p.text as string)
+          .join("\n");
+        return ctx.session.prompt({ sessionID, text });
+      },
+    },
+    _client: {
+      post: async (req: { url?: string; body?: { sessionID?: string; destination?: { directory?: string } } }) => {
+        if (req?.url === "/experimental/control-plane/move-session") {
+          await ctx.session.move({ sessionID: req.body?.sessionID ?? "", directory: req.body?.destination?.directory ?? "" });
+          return { response: { status: 200 }, data: {} };
+        }
+        throw new Error(`doppler loader: no transport for ${req?.url ?? "unknown url"}`);
+      },
+    },
+  };
+}
+
+// The record `doppler plugin status` reads, plus `unsupported`.
+type LoaderReport = {
+  home: string;
+  plugins: Array<{ name: string; file: string; ok: boolean; error?: string; stamp?: string; copied?: boolean; unsupported?: string[] }>;
+  at: string;
+};
+
+// Load the personal root's plugins and register their hooks on the host's
+// domains; discovery, stamping, caching and reporting are the legacy loader's
+// machinery unchanged.
+export async function setupLoader(ctx: LoaderCtx): Promise<() => void> {
+  const home = personalRoot();
+  const dir = path.join(home, "plugins");
+  const files = rootPlugins(home);
+  const { known, copied, hadReport } = lastStamps(home);
+  const loaded: LoaderReport["plugins"] = [];
+  const keep = new Set<string>();
+
+  const chains = new Map<string, Array<(...args: unknown[]) => Promise<unknown>>>();
+  const unsupported = new Map<string, Set<string>>(); // entry label → hook names
+
+  const register = (label: string, h: Record<string, unknown> | undefined) => {
+    if (!h || typeof h !== "object") return;
+    for (const [key, value] of Object.entries(h)) {
+      if (typeof value !== "function") continue;
+      if (LEGACY_HOOKS.has(key)) {
+        const chain = chains.get(key) ?? [];
+        chain.push(value as (...args: unknown[]) => Promise<unknown>);
+        chains.set(key, chain);
+        continue;
+      }
+      const set = unsupported.get(label) ?? new Set<string>();
+      set.add(key);
+      unsupported.set(label, set);
+    }
+  };
+
+  const input = {
+    client: legacyClient(ctx),
+    directory: ctx.location?.directory,
+    project: ctx.location?.project,
+  } as unknown as Parameters<typeof DopplerPluginLoader>[0];
+
+  for (const file of files) {
+    const full = path.join(dir, file);
+    const label = `${file.replace(/\.[cm]?[jt]s$/, "")}`;
+    const stamp = pluginStamp(full);
+    try {
+      const target = importTarget(home, dir, file, stamp, known, copied, hadReport);
+      if (target.cached) keep.add(target.cached);
+      let mod: Record<string, unknown>;
+      let used = target;
+      try {
+        mod = (await import(target.url)) as Record<string, unknown>;
+      } catch (first) {
+        if (!target.cached) throw first;
+        const retry = importTarget(home, dir, file, `${stamp}#retry`, known, copied, hadReport);
+        if (retry.cached) keep.add(retry.cached);
+        mod = (await import(retry.url)) as Record<string, unknown>;
+        used = retry;
+      }
+      const ranCopy = !!used.cached;
+      const fns = pluginFns(mod);
+      if (!fns.length) {
+        loaded.push({ name: label, file, ok: false, error: "exports no plugin function", stamp, copied: ranCopy });
+        continue;
+      }
+      for (const [name, fn] of fns) {
+        const result = await fn(input);
+        register(name === "default" ? label : `${label}:${name}`, result as Record<string, unknown>);
+        const entry: LoaderReport["plugins"][number] = {
+          name: name === "default" ? label : `${label}:${name}`,
+          file,
+          ok: true,
+          stamp,
+          copied: ranCopy,
+        };
+        const uns = unsupported.get(entry.name);
+        if (uns?.size) entry.unsupported = [...uns];
+        loaded.push(entry);
+      }
+    } catch (err) {
+      loaded.push({ name: label, file, ok: false, error: String((err as Error)?.message ?? err), stamp });
+    }
+  }
+
+  pruneCache(home, keep);
+
+  // The chain runs in filename order, and every link sees the same arguments
+  // so output mutations survive.
+  const runChain = async (key: string, ...args: unknown[]) => {
+    for (const fn of chains.get(key) ?? []) await fn(...args);
+  };
+
+  // The report lands before any registration: a hook that throws there must
+  // not take the record of what loaded down with it.
+  const report: LoaderReport = { home, plugins: loaded, at: new Date().toISOString() };
+  try {
+    fs.writeFileSync(path.join(home, "plugins.loaded.json"), `${JSON.stringify(report, null, 2)}\n`);
+  } catch {
+    // An unwritable root is not a reason to fail the session.
+  }
+
+  let stopped = false;
+  const controller = new AbortController();
+
+  // The host stream carries no user-message content (assistant only); the
+  // prompt hook below synthesizes it.
+  if (chains.has("event")) {
+    void (async () => {
+      try {
+        for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
+          if (stopped) break;
+          for (const translated of toLegacyEvent(event)) {
+            await runChain("event", { event: translated });
+          }
+        }
+      } catch {
+        // subscription closed
+      }
+    })();
+  }
+
+  // The prompt hook feeds the event chain the user-message pair legacy
+  // plugins track; the id is synthetic — only a correlation key.
+  if (chains.has("chat.message")) {
+    let userSeq = 0;
+    await ctx.session.hook("prompt", async (event: any) => {
+      const parts = [{ type: "text", text: event?.prompt?.text ?? "" }];
+      await runChain(
+        "chat.message",
+        { sessionID: event?.sessionID, agent: event?.agent, model: event?.model, variant: event?.variant },
+        { parts },
+      );
+      const userID = `usr_${++userSeq}`;
+      await runChain("event", { event: { type: "message.updated", properties: { info: { id: userID, role: "user", sessionID: event?.sessionID } } } });
+      if (parts[0].text)
+        await runChain("event", { event: { type: "message.part.updated", properties: { part: { type: "text", messageID: userID, text: parts[0].text } } } });
+    });
+  }
+
+  // output.args aliases the event's input object: a mutation reaches the
+  // caller the way it did under legacy hosts, and a throw still stops the call.
+  if (chains.has("tool.execute.before"))
+    await ctx.tool.hook("execute.before", async (event: any) => {
+      await runChain("tool.execute.before", { tool: event?.tool, sessionID: event?.sessionID }, { args: event?.input });
+    });
+  if (chains.has("tool.execute.after"))
+    await ctx.tool.hook("execute.after", async (event: any) => {
+      await runChain(
+        "tool.execute.after",
+        { tool: event?.tool, sessionID: event?.sessionID },
+        { result: event?.result, error: event?.error },
+      );
+    });
+
+  // Shapes pass through in the host form; a legacy-shape matcher sees nothing
+  // rather than something wrong.
+  if (chains.has("chat.params"))
+    await ctx.session.hook("context", async (event: any) => {
+      await runChain("chat.params", { sessionID: event?.sessionID, agent: event?.agent, model: event?.model }, { params: event?.options, headers: {} });
+    });
+  if (chains.has("experimental.chat.messages.transform"))
+    await ctx.session.hook("context", async (event: any) => {
+      await runChain("experimental.chat.messages.transform", { sessionID: event?.sessionID, agent: event?.agent, model: event?.model }, { messages: event?.messages });
+    });
+  if (chains.has("experimental.chat.system.transform"))
+    await ctx.session.hook("context", async (event: any) => {
+      await runChain("experimental.chat.system.transform", {}, { system: event?.system });
+    });
+
+  if (chains.has("chat.headers"))
+    await ctx.session.hook("model.request", async (event: any) => {
+      await runChain("chat.headers", { sessionID: event?.sessionID, model: event?.model, kind: event?.kind }, { headers: event?.headers });
+    });
+
+  if (chains.has("permission.ask"))
+    await ctx.permission.hook("evaluate", async (event: any) => {
+      await runChain(
+        "permission.ask",
+        { sessionID: event?.sessionID, action: event?.action, resource: event?.resources?.[0] },
+        { permission: event?.effect },
+      );
+    });
+
+  if (chains.has("shell.env"))
+    await ctx.shell.hook("create.before", async (event: any) => {
+      await runChain("shell.env", { cwd: event?.cwd, command: event?.command }, { env: event?.env });
+    });
+
+  return () => {
+    stopped = true;
+    controller.abort();
+  };
+}

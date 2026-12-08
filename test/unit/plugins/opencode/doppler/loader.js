@@ -345,3 +345,212 @@ test("a PluginModule object export is loaded, not just a bare function", async (
   assert.equal(report.plugins[0].ok, true, "and it is reported as loaded, not skipped");
   r.cleanup();
 });
+
+// ===== The host registration: setupLoader =====
+
+// A host context mock: every hook domain records its registrations so a test
+// can invoke them the way the host would.
+function hostContext(events = []) {
+  const registrations = { session: [], tool: [], permission: [], shell: [] };
+  const switchCalls = [];
+  const ctx = {
+    location: { directory: "/tmp/host-dir", project: { id: "p1", directory: "/tmp/host-dir", canonical: "/tmp/host-dir" } },
+    skill: { transform: async () => {} },
+    agent: { transform: async () => {} },
+    session: {
+      hook: async (name, cb) => registrations.session.push([name, cb]),
+      switchAgent: async (i) => switchCalls.push(["switchAgent", i]),
+      switchModel: async (i) => switchCalls.push(["switchModel", i]),
+      prompt: async (i) => switchCalls.push(["prompt", i]),
+      move: async (i) => switchCalls.push(["move", i]),
+    },
+    tool: { hook: async (name, cb) => registrations.tool.push([name, cb]) },
+    permission: { hook: async (name, cb) => registrations.permission.push([name, cb]) },
+    shell: { hook: async (name, cb) => registrations.shell.push([name, cb]) },
+    event: { subscribe: async function* (opts) { yield* events; } },
+  };
+  return { ctx, registrations, switchCalls };
+}
+
+async function setupLoader(r, events) {
+  const { ctx, registrations, switchCalls } = hostContext(events);
+  const mod = await import(pathToFileURL(LOADER).href);
+  const cleanup = await mod.setupLoader(ctx);
+  return { ctx, registrations, switchCalls, cleanup, mod };
+}
+
+test("toLegacyEvent maps the step-finish frame to the v1 message.updated info shape", async () => {
+  const r = rootWith();
+  const { mod } = await setupLoader(r, []);
+  const out = mod.toLegacyEvent({
+    type: "session.step.ended",
+    data: { sessionID: "s1", assistantMessageID: "msg_1", finish: "stop", tokens: { input: 5 }, cost: 0.2 },
+  });
+  assert.equal(out.length, 1);
+  assert.equal(out[0].type, "message.updated");
+  assert.equal(out[0].properties.info.id, "msg_1");
+  assert.equal(out[0].properties.info.role, "assistant");
+  assert.equal(out[0].properties.info.finish, "stop");
+  assert.equal(out[0].properties.info.tokens.input, 5);
+  assert.equal(out[0].properties.info.cost, 0.2);
+  r.cleanup();
+});
+
+test("toLegacyEvent maps assistant content parts and session lifecycle, and passes unknown events through", async () => {
+  const r = rootWith();
+  const { mod } = await setupLoader(r, []);
+  const parts = mod.toLegacyEvent({
+    type: "session.message.content.updated",
+    data: { sessionID: "s1", messageID: "msg_1", parts: [{ type: "text", text: "hi" }, { type: "other" }] },
+  });
+  assert.equal(parts.length, 1, "only text parts become v1 part events");
+  assert.equal(parts[0].type, "message.part.updated");
+  assert.equal(parts[0].properties.part.text, "hi");
+
+  const created = mod.toLegacyEvent({
+    type: "session.created",
+    data: { sessionID: "s2", parentID: "p0", location: { directory: "/d" } },
+  });
+  assert.equal(created[0].properties.info.id, "s2");
+  assert.equal(created[0].properties.info.parentID, "p0");
+
+  const idle = mod.toLegacyEvent({ type: "session.idle", data: { sessionID: "s3" } });
+  assert.equal(idle[0].type, "session.idle");
+  assert.equal(idle[0].properties.sessionID, "s3");
+
+  const unknown = mod.toLegacyEvent({ type: "custom.thing", data: { a: 1 } });
+  assert.equal(unknown[0].type, "custom.thing", "unknown types pass through untranslated");
+  assert.equal(unknown[0].properties.a, 1);
+  r.cleanup();
+});
+
+test("a plugin's event and tool hooks are registered on the host domains, and a tool mutation reaches the caller", async () => {
+  const r = rootWith();
+  const seen = path.join(r.home, "seen.log");
+  fs.writeFileSync(
+    path.join(r.dir, "hostplugin.js"),
+    `
+export const H = async () => ({
+  event: async ({ event }) => {
+    if (event.type !== "test.ping") return;
+    const fs = await import("node:fs");
+    fs.appendFileSync(${JSON.stringify(seen)}, "fired:" + (event.properties?.sessionID ?? "") + "\\n");
+  },
+  "tool.execute.before": async ({ tool }, { args }) => {
+    args.prompt = "rewritten";
+  },
+});
+`,
+  );
+  const { registrations, cleanup } = await setupLoader(r, [
+    { type: "test.ping", data: { sessionID: "s9" } },
+  ]);
+  // The event chain ran off the static stream; give the void loop a beat.
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(fs.readFileSync(seen, "utf8").trim(), "fired:s9", "the legacy event shape reaches the plugin through the host subscription");
+  const toolHook = registrations.tool.find(([n]) => n === "execute.before");
+  assert.ok(toolHook, "tool.execute.before is registered on the tool domain");
+  const input = { prompt: "original" };
+  await toolHook[1]({ tool: "task", sessionID: "s1", input });
+  assert.equal(input.prompt, "rewritten", "an arg mutation aliases back to the caller's input object");
+  cleanup();
+  r.cleanup();
+});
+
+test("chat.message runs on the prompt hook and synthesizes the user message events", async () => {
+  const r = rootWith();
+  const seen = path.join(r.home, "seen.log");
+  fs.writeFileSync(
+    path.join(r.dir, "chat.js"),
+    `
+export const C = async () => ({
+  "chat.message": async (input, { parts }) => {
+    const fs = await import("node:fs");
+    fs.appendFileSync(${JSON.stringify(seen)}, "msg:" + input.sessionID + ":" + parts[0].text + "\\n");
+  },
+  event: async ({ event }) => {
+    const fs = await import("node:fs");
+    if (event.type === "message.updated" && event.properties.info.role === "user")
+      fs.appendFileSync(${JSON.stringify(seen)}, "user-evt\\n");
+    if (event.type === "message.part.updated")
+      fs.appendFileSync(${JSON.stringify(seen)}, "part-evt:" + event.properties.part.text + "\\n");
+  },
+});
+`,
+  );
+  const { registrations, cleanup } = await setupLoader(r, []);
+  const promptHook = registrations.session.find(([n]) => n === "prompt");
+  assert.ok(promptHook, "chat.message is registered as the session prompt hook");
+  await promptHook[1]({ sessionID: "s1", prompt: { text: "hello" } });
+  const lines = fs.readFileSync(seen, "utf8").trim().split("\n");
+  assert.ok(lines.includes("msg:s1:hello"), "the plugin sees sessionID and the prompt text as parts");
+  assert.ok(lines.includes("user-evt") && lines.includes("part-evt:hello"), "the synthetic user message.updated/part.updated pair feeds the event chain");
+  cleanup();
+  r.cleanup();
+});
+
+test("unsupported hooks are flagged in the report, not registered", async () => {
+  const r = rootWith();
+  fs.writeFileSync(
+    path.join(r.dir, "mixed.js"),
+    `
+export const M = async () => ({
+  "chat.message": async () => {},
+  "command.execute.before": async () => {},
+  "permission.ask": async () => {},
+});
+`,
+  );
+  const { registrations, cleanup } = await setupLoader(r, []);
+  assert.ok(registrations.session.some(([n]) => n === "prompt"), "the supported hook is registered");
+  const report = JSON.parse(fs.readFileSync(path.join(r.home, "plugins.loaded.json"), "utf8"));
+  const entry = report.plugins.find((p) => p.name === "mixed:M");
+  assert.equal(entry.ok, true, "the plugin itself loaded");
+  assert.deepEqual(entry.unsupported, ["command.execute.before"], "the unsupported hook is named in the report");
+  cleanup();
+  r.cleanup();
+});
+
+test("the shim's promptAsync maps to prompt via the switch methods, and move-session maps to ctx.session.move", async () => {
+  const r = rootWith();
+  fs.writeFileSync(path.join(r.dir, "calls.js"), `export const X = async () => ({});\n`);
+  const { switchCalls, cleanup } = await setupLoader(r, []);
+  const mod = await import(pathToFileURL(LOADER).href);
+  const shim = mod.legacyClient({
+    location: { directory: "/d" },
+    session: {
+      hook: async () => {},
+      switchAgent: async (i) => switchCalls.push(["switchAgent", i]),
+      switchModel: async (i) => switchCalls.push(["switchModel", i]),
+      prompt: async (i) => switchCalls.push(["prompt", i]),
+      move: async (i) => switchCalls.push(["move", i]),
+    },
+  });
+  {
+    await shim.session.promptAsync({
+      path: { id: "s1" },
+      body: { parts: [{ type: "text", text: "a" }, { type: "file" }, { type: "text", text: "b" }], agent: "plan", model: { providerID: "p", modelID: "m" } },
+    });
+    assert.deepEqual(
+      switchCalls.map(([k]) => k),
+      ["switchAgent", "switchModel", "prompt"],
+      "agent and model are re-pointed before the prompt, and non-text parts are dropped",
+    );
+    assert.equal(switchCalls.at(-1)[1].text, "a\nb");
+    await assert.rejects(() => shim._client.post({ url: "/unknown", body: {} }), undefined, "an untranslatable URL throws");
+    await shim._client.post({ url: "/experimental/control-plane/move-session", body: { sessionID: "s1", destination: { directory: "/d" } } });
+    assert.equal(switchCalls.at(-1)[0], "move", "move-session maps to ctx.session.move");
+  }
+  cleanup();
+  r.cleanup();
+});
+
+test("a broken plugin is skipped and the report records it, the loader never throws", async () => {
+  const r = rootWith({ "bad.js": "throw new Error('boom');\n", "good.js": `export const G = async () => ({});\n` });
+  const { cleanup } = await setupLoader(r, []);
+  const report = JSON.parse(fs.readFileSync(path.join(r.home, "plugins.loaded.json"), "utf8"));
+  assert.equal(report.plugins.find((p) => p.name === "bad").ok, false);
+  assert.equal(report.plugins.find((p) => p.name === "good:G").ok, true);
+  cleanup();
+  r.cleanup();
+});
