@@ -198,10 +198,6 @@ export async function setup(ctx: SetupCtx): Promise<() => void> {
       });
     }
 
-    // The personal root's plugins load here too: a package has one server
-    // part, so the loader cannot be a second registered entry. A broken
-    // personal root still degrades to "no personal plugins", never to
-    // "opencode will not boot" — the catch below already enforces that.
     cleanups.push(await setupLoader(ctx as unknown as LoaderCtx));
   } catch {
     // best-effort: same contract as the V1 config hook
@@ -227,9 +223,7 @@ export async function setup(ctx: SetupCtx): Promise<() => void> {
     for (let i = cleanups.length - 1; i >= 0; i--) {
       try {
         cleanups[i]();
-      } catch {
-        // a cleanup that throws must not skip the others
-      }
+      } catch {}
     }
     controller.abort();
   };

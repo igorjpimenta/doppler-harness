@@ -346,11 +346,10 @@ test("a PluginModule object export is loaded, not just a bare function", async (
   r.cleanup();
 });
 
-// ===== The host registration: setupLoader — same discovery, translated registrations =====
+// ===== The host registration: setupLoader =====
 
-// A host context mock. Every hook domain records its registrations so a test can
-// invoke them the way the host would, and the event source is a plain array
-// consumed once — the loader's subscription ends when the stream does.
+// A host context mock: every hook domain records its registrations so a test
+// can invoke them the way the host would.
 function hostContext(events = []) {
   const registrations = { session: [], tool: [], permission: [], shell: [] };
   const switchCalls = [];

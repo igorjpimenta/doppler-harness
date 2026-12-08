@@ -1,28 +1,11 @@
 // doppler → OpenCode plugin loader. Engine-owned: read in place, never copied.
-//
-// It exists because OpenCode builds its plugin list before any plugin runs, so
-// the bridge cannot register one from its config hook — the only ways in are the
-// config file's `plugin` array and the plugin directories, neither of which the
-// personal root can occupy without a copy. So this is the registered entry: one
-// line in the user's config, pointing here, and it discovers the personal root's
-// plugins at load time. New and edited plugin files are live on the next reload
-// with no re-install — the same "read in place" property everything else in the
-// root has. (A reload rebuilds the instance and re-runs this loader; the
-// per-file stamp below is what makes that re-run execute the edited file
-// instead of the ESM cache's copy of it.)
-//
-// It ships no plugin of its own. What it loads is the user's, in filename order,
-// and what it does about a broken one is carry on: a personal root that has one
-// bad plugin is a session that should still work, not one that refuses to start.
-//
-// Two host generations, one file. The current host reaches the discovery
-// through `setupLoader(ctx)`, which the bridge's setup() calls — a package has
-// one server part, so the loader cannot be a second registered entry. That side
-// keeps the discovery, stamping and reporting machinery identical and
-// translates the legacy hook vocabulary onto the host's domains: a personal
-// root keeps one body of plugin code across both. What has no counterpart on
-// the current host is reported, never silently dropped. Legacy (v1) hosts call
-// the bare-function export and get the hooks object instead.
+// The host builds its plugin list before any plugin runs, so the personal
+// root's plugins cannot register themselves — this entry discovers them at
+// load time, in filename order, and a broken one never stops the session.
+// Legacy (v1) hosts call the bare-function export and get a hooks object;
+// the current host reaches the same discovery through setup(), which
+// translates the legacy hook vocabulary onto its domains — anything without
+// a counterpart is reported, never silently dropped.
 
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -434,16 +417,8 @@ export const DopplerPluginLoader: Plugin = async (input: PluginInput) => {
 
 export default DopplerPluginLoader;
 
-// ===== The host registration: the same discovery, through setup() =====
-//
-// The host calls the bridge's setup(ctx); a package has one server part, so
-// the loader rides along there instead of being a second config entry. What the
-// legacy `DopplerPluginLoader` returned as a hooks object, this path registers
-// on the domain that owns each operation, translating shapes as it goes.
-
-// Structural shape of the plugin context, limited to what the loader calls.
-// Declared locally like SetupCtx in setup.ts — the bridge keeps zero runtime
-// dependency on either SDK.
+// The host registration: the same discovery, registered on the domains that
+// own each operation.
 export interface LoaderCtx {
   location: { directory: string; project?: { id: string; directory: string; canonical: string } | null };
   skill: { transform(cb: (editor: { add(skill: unknown): void }) => void): Promise<unknown> };
@@ -460,9 +435,8 @@ export interface LoaderCtx {
   event: { subscribe(options?: { types?: string[]; signal?: AbortSignal }): AsyncIterable<{ type: string; data?: Record<string, unknown> }> };
 }
 
-// The legacy hook names this registration knows how to serve. Anything a
-// plugin returns outside this set (and the object-shaped tool/auth/provider
-// maps) is reported as unsupported rather than registered inert.
+// Legacy hook names this registration serves; anything else (including the
+// object-shaped tool/auth/provider maps) is reported as unsupported.
 const LEGACY_HOOKS = new Set([
   "event",
   "tool.execute.before",
@@ -476,20 +450,10 @@ const LEGACY_HOOKS = new Set([
   "experimental.chat.system.transform",
 ]);
 
-// A host event → the legacy event shapes personal plugins were written
-// against. A host type with no legacy counterpart passes through untranslated
-// — a legacy plugin's own type check simply never matches, which is the same
-// "unknown event" behavior the legacy host had.
-//   session.step.ended   carries the finished step's tokens/cost under data;
-//                        legacy hosts delivered the same snapshot as
-//                        message.updated (info.role "assistant", info.finish).
-//   session.message.content.updated  is the host's assistant-content stream;
-//                        each text part maps to one legacy
-//                        message.part.updated.
-//   session.created      the host payload is a flat summary — rebuilt as the
-//                        legacy info object (id/directory/parentID are what
-//                        the personal plugins read).
-//   session.idle         same name, payload moved from properties to data.
+// A host event → the legacy event shapes personal plugins read. A host type
+// with no legacy counterpart passes through untranslated, so a legacy
+// plugin's own type check never matches — the legacy host's "unknown event"
+// behavior.
 export function toLegacyEvent(event: { type: string; data?: Record<string, unknown> }): Array<{
   type: string;
   properties: Record<string, unknown>;
@@ -541,24 +505,9 @@ export function toLegacyEvent(event: { type: string; data?: Record<string, unkno
   }
 }
 
-// The legacy PluginInput.client surface the personal plugins call, standing on
-// the host's domain methods. Everything the context does not carry is a no-op
-// or a throw the plugin's own safe() wrapper absorbs — a shim must degrade,
-// never invent.
-//   app.log / tui.showToast   the host exposes neither from a server part;
-//                             plugins with their own sinks (a file, console)
-//                             keep working, and the worktree plugin's failure
-//                             toast is dropped.
-//   session.promptAsync       the legacy parts-array admission becomes a text
-//                             prompt: text parts joined, non-text parts
-//                             dropped, agent/model re-pointed first via the
-//                             switch methods. Used only by the worktree
-//                             plugin's replay.
-//   _client.post              the one raw URL a personal plugin calls
-//                             (move-session) maps to ctx.session.move; any
-//                             other URL throws, which safe() catches.
-// Exposed for the loader's own tests: the shim is otherwise only reachable
-// from inside a running plugin hook.
+// The legacy client surface personal plugins call, standing on the host's
+// domain methods. What the context does not carry degrades to a no-op or a
+// throw — never invented. Exposed for the loader's own tests.
 export function legacyClient(ctx: LoaderCtx) {
   return {
     app: { log: async () => {} },
@@ -592,8 +541,7 @@ export function legacyClient(ctx: LoaderCtx) {
   };
 }
 
-// What actually loaded, in the same record shape `doppler plugin status` reads,
-// plus `unsupported`: the legacy hook names this host cannot serve.
+// The record `doppler plugin status` reads, plus `unsupported`.
 type LoaderReport = {
   home: string;
   plugins: Array<{ name: string; file: string; ok: boolean; error?: string; stamp?: string; copied?: boolean; unsupported?: string[] }>;
@@ -601,9 +549,8 @@ type LoaderReport = {
 };
 
 // Load the personal root's plugins and register their hooks on the host's
-// domains. Discovery, stamping, caching and reporting are the legacy loader's
-// machinery unchanged; only the registration back end differs. Returns the
-// cleanup that stops the event subscription; the caller composes it with its own.
+// domains; discovery, stamping, caching and reporting are the legacy loader's
+// machinery unchanged.
 export async function setupLoader(ctx: LoaderCtx): Promise<() => void> {
   const home = personalRoot();
   const dir = path.join(home, "plugins");
@@ -631,8 +578,6 @@ export async function setupLoader(ctx: LoaderCtx): Promise<() => void> {
     }
   };
 
-  // The legacy PluginInput contract the plugin functions type against; the shim
-  // stands in for the parts of the legacy client the context does not carry.
   const input = {
     client: legacyClient(ctx),
     directory: ctx.location?.directory,
@@ -684,14 +629,14 @@ export async function setupLoader(ctx: LoaderCtx): Promise<() => void> {
 
   pruneCache(home, keep);
 
-  // Same ordering rule as v1: the chain runs in filename order, and every link
-  // sees the same arguments so output mutations survive.
+  // The chain runs in filename order, and every link sees the same arguments
+  // so output mutations survive.
   const runChain = async (key: string, ...args: unknown[]) => {
     for (const fn of chains.get(key) ?? []) await fn(...args);
   };
 
-  // The report lands before any registration: a hook that throws at registration
-  // time must not take the record of what loaded down with it.
+  // The report lands before any registration: a hook that throws there must
+  // not take the record of what loaded down with it.
   const report: LoaderReport = { home, plugins: loaded, at: new Date().toISOString() };
   try {
     fs.writeFileSync(path.join(home, "plugins.loaded.json"), `${JSON.stringify(report, null, 2)}\n`);
@@ -702,9 +647,8 @@ export async function setupLoader(ctx: LoaderCtx): Promise<() => void> {
   let stopped = false;
   const controller = new AbortController();
 
-  // event → one subscription for the whole chain. The user-prompt synthesis
-  // lives with the prompt hook below, because the host's event stream carries
-  // no user message content (assistant content only).
+  // The host stream carries no user-message content (assistant only); the
+  // prompt hook below synthesizes it.
   if (chains.has("event")) {
     void (async () => {
       try {
@@ -720,12 +664,8 @@ export async function setupLoader(ctx: LoaderCtx): Promise<() => void> {
     })();
   }
 
-  // chat.message → the prompt hook. The host's admission event names the
-  // session directly, so the legacy fingerprint machinery personal plugins
-  // never needed is not reproduced here; and the same admission feeds the
-  // event stream the user-message tracking reads (a synthetic id per
-  // admission — the legacy message id was only ever a correlation key for
-  // these hooks).
+  // The prompt hook feeds the event chain the user-message pair legacy
+  // plugins track; the id is synthetic — only a correlation key.
   if (chains.has("chat.message")) {
     let userSeq = 0;
     await ctx.session.hook("prompt", async (event: any) => {
@@ -742,9 +682,8 @@ export async function setupLoader(ctx: LoaderCtx): Promise<() => void> {
     });
   }
 
-  // tool.execute.before / after → the tool domain. output.args aliases the
-  // event's input object, so a v1 mutation reaches the caller the way it did
-  // under v1, and a throw still stops the call.
+  // output.args aliases the event's input object: a mutation reaches the
+  // caller the way it did under legacy hosts, and a throw still stops the call.
   if (chains.has("tool.execute.before"))
     await ctx.tool.hook("execute.before", async (event: any) => {
       await runChain("tool.execute.before", { tool: event?.tool, sessionID: event?.sessionID }, { args: event?.input });
@@ -758,11 +697,8 @@ export async function setupLoader(ctx: LoaderCtx): Promise<() => void> {
       );
     });
 
-  // The three context-stage legacy hooks all read from the host's context
-  // hook, which runs immediately before every agent model request. Shapes
-  // pass through in the host's form — the messages are stored messages, not
-  // the legacy {info,parts} pair — so a plugin that pattern-matches the
-  // legacy shape sees nothing rather than something wrong.
+  // Shapes pass through in the host form; a legacy-shape matcher sees nothing
+  // rather than something wrong.
   if (chains.has("chat.params"))
     await ctx.session.hook("context", async (event: any) => {
       await runChain("chat.params", { sessionID: event?.sessionID, agent: event?.agent, model: event?.model }, { params: event?.options, headers: {} });
