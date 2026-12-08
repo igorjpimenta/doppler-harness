@@ -10,6 +10,7 @@ import { paths, globalAgentsMd, hasEntries, overlaySkillRoots } from "../../../s
 import { enforce, hookFiles, runHook, compiledPermission } from "../../../src/policy.ts";
 import { readAgents } from "../../../src/agents.ts";
 import { discoverSkills } from "../../../src/skills.ts";
+import { setupLoaderV2, type LoaderV2Ctx } from "./loader.ts";
 
 
 // Structural shape of the plugin context setup() receives, limited to what it calls.
@@ -138,6 +139,7 @@ export function permissionRuleset(
 }
 
 export async function setup(ctx: SetupCtx): Promise<() => void> {
+  const cleanups: Array<() => void> = [];
   try {
     const roots = [paths().skills, ...overlaySkillRoots()].filter(hasEntries);
     const skills = discoverSkills(roots);
@@ -195,6 +197,12 @@ export async function setup(ctx: SetupCtx): Promise<() => void> {
         if (match) e.effect = match;
       });
     }
+
+    // The personal root's plugins load here too: a package has one server
+    // part, so the loader cannot be a second registered entry. A broken
+    // personal root still degrades to "no personal plugins", never to
+    // "opencode will not boot" — the catch below already enforces that.
+    cleanups.push(await setupLoaderV2(ctx as unknown as LoaderV2Ctx));
   } catch {
     // best-effort: same contract as the V1 config hook
   }
@@ -215,6 +223,15 @@ export async function setup(ctx: SetupCtx): Promise<() => void> {
       for (const file of hookFiles()) runHook(path.join(paths().hooks, file), payload);
     }
   })().catch(() => {});
-  return () => controller.abort();
+  return () => {
+    for (let i = cleanups.length - 1; i >= 0; i--) {
+      try {
+        cleanups[i]();
+      } catch {
+        // a cleanup that throws must not skip the others
+      }
+    }
+    controller.abort();
+  };
 }
 

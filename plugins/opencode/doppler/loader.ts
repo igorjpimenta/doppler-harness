@@ -14,6 +14,15 @@
 // It ships no plugin of its own. What it loads is the user's, in filename order,
 // and what it does about a broken one is carry on: a personal root that has one
 // bad plugin is a session that should still work, not one that refuses to start.
+//
+// Two host generations, one file. V1 hosts call the bare-function export and get
+// the hooks object; V2 hosts reach the same discovery through
+// `setupLoaderV2(ctx)`, which the bridge's setup() calls — a v2 package has one
+// server part, so the loader cannot be a second registered entry. The v2 side
+// keeps the discovery, stamping and reporting machinery identical and
+// translates the v1 hook vocabulary onto the v2 domains: a personal root keeps
+// one body of plugin code across both hosts. What has no v2 counterpart is
+// reported, never silently dropped.
 
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -424,3 +433,368 @@ export const DopplerPluginLoader: Plugin = async (input: PluginInput) => {
 };
 
 export default DopplerPluginLoader;
+
+// ===== V2: the same discovery, registered through the v2 context =====
+//
+// The v2 host calls the bridge's setup(ctx); a package has one server part, so
+// the loader rides along there instead of being a second config entry. What the
+// v1 `DopplerPluginLoader` returned as a hooks object, the v2 path registers on
+// the domain that owns each operation, translating shapes as it goes.
+
+// Structural shape of the v2 plugin context, limited to what the loader calls.
+// Declared locally like SetupCtx in setup.ts — the bridge keeps zero runtime
+// dependency on either SDK.
+export interface LoaderV2Ctx {
+  location: { directory: string; project?: { id: string; directory: string; canonical: string } | null };
+  skill: { transform(cb: (editor: { add(skill: unknown): void }) => void): Promise<unknown> };
+  session: {
+    hook(name: string, cb: (event: never) => void | Promise<void>): Promise<unknown>;
+    switchAgent(input: { sessionID: string; agent: string }): Promise<unknown>;
+    switchModel(input: { sessionID: string; model: { providerID: string; id: string } }): Promise<unknown>;
+    prompt(input: { sessionID: string; text: string }): Promise<unknown>;
+    move(input: { sessionID: string; directory: string }): Promise<unknown>;
+  };
+  tool: { hook(name: string, cb: (event: never) => void | Promise<void>): Promise<unknown> };
+  permission: { hook(name: string, cb: (event: never) => void | Promise<void>): Promise<unknown> };
+  shell: { hook(name: string, cb: (event: never) => void | Promise<void>): Promise<unknown> };
+  event: { subscribe(options?: { types?: string[]; signal?: AbortSignal }): AsyncIterable<{ type: string; data?: Record<string, unknown> }> };
+}
+
+// The v1 hook names a v2 registration knows how to serve. Anything a plugin
+// returns outside this set (and the object-shaped tool/auth/provider maps) is
+// reported as unsupported rather than registered inert.
+const V2_TRANSLATED_HOOKS = new Set([
+  "event",
+  "tool.execute.before",
+  "tool.execute.after",
+  "chat.message",
+  "chat.params",
+  "chat.headers",
+  "shell.env",
+  "permission.ask",
+  "experimental.chat.messages.transform",
+  "experimental.chat.system.transform",
+]);
+
+// v2 event → the v1 event shapes personal plugins were written against. A v2
+// type with no v1 counterpart passes through untranslated — a v1 plugin's own
+// type check simply never matches, which is the same "unknown event" behavior
+// the v1 host had.
+//   session.step.ended   carries the finished step's tokens/cost under data;
+//                        v1 delivered the same snapshot as message.updated
+//                        (info.role "assistant", info.finish).
+//   session.message.content.updated  is the v2 assistant-content stream; each
+//                        text part maps to one v1 message.part.updated.
+//   session.created      v2 data is a flat summary — rebuilt as the v1 info
+//                        object (id/directory/parentID are what the personal
+//                        plugins read).
+//   session.idle         same name, payload moved from properties to data.
+export function translateV1Event(event: { type: string; data?: Record<string, unknown> }): Array<{
+  type: string;
+  properties: Record<string, unknown>;
+}> {
+  const data = (event?.data ?? {}) as Record<string, any>;
+  switch (event?.type) {
+    case "session.step.ended":
+      return [
+        {
+          type: "message.updated",
+          properties: {
+            info: {
+              id: data.assistantMessageID,
+              sessionID: data.sessionID,
+              role: "assistant",
+              finish: data.finish ?? null,
+              tokens: data.tokens ?? null,
+              cost: data.cost,
+            },
+          },
+        },
+      ];
+    case "session.message.content.updated": {
+      const parts = (Array.isArray(data.content) ? data.content : Array.isArray(data.parts) ? data.parts : []);
+      return parts
+        .filter((p) => p?.type === "text" && typeof p.text === "string")
+        .map((p) => ({
+          type: "message.part.updated",
+          properties: { part: { type: "text", messageID: data.messageID, sessionID: data.sessionID, text: p.text } },
+        }));
+    }
+    case "session.created":
+      return [
+        {
+          type: "session.created",
+          properties: {
+            info: {
+              id: data.sessionID,
+              directory: data.location?.directory ?? null,
+              parentID: data.parentID ?? null,
+            },
+          },
+        },
+      ];
+    case "session.idle":
+      return [{ type: "session.idle", properties: { sessionID: data.sessionID } }];
+    default:
+      return [{ type: event?.type, properties: { ...data } }];
+  }
+}
+
+// The v1 PluginInput.client surface the personal plugins call, standing on v2
+// domain methods. Everything the v2 context does not carry is a no-op or a
+// throw the plugin's own safe() wrapper absorbs — a shim must degrade, never
+// invent.
+//   app.log / tui.showToast   v2 exposes neither from a server part; plugins
+//                             with their own sinks (a file, console) keep
+//                             working, and the worktree plugin's failure toast
+//                             is dropped.
+//   session.promptAsync       the v1 parts-array admission becomes a v2 text
+//                             prompt: text parts joined, non-text parts
+//                             dropped, agent/model re-pointed first via the
+//                             switch methods. Used only by the worktree
+//                             plugin's replay.
+//   _client.post              the one raw URL a personal plugin calls
+//                             (move-session) maps to ctx.session.move; any
+//                             other URL throws, which safe() catches.
+// Exposed for the loader's own tests: the shim is otherwise only reachable
+// from inside a running plugin hook.
+export function v1ClientShim(ctx: LoaderV2Ctx) {
+  return {
+    app: { log: async () => {} },
+    tui: { showToast: async () => {} },
+    session: {
+      promptAsync: async (req: { path?: { id?: string }; body?: { parts?: Array<{ type: string; text?: string }>; agent?: string; model?: { providerID?: string; modelID?: string; id?: string } } }) => {
+        const sessionID = req?.path?.id;
+        if (!sessionID) throw new Error("promptAsync requires path.id");
+        if (req.body?.agent) await ctx.session.switchAgent({ sessionID, agent: req.body.agent });
+        if (req.body?.model)
+          await ctx.session.switchModel({
+            sessionID,
+            model: { providerID: req.body.model.providerID ?? "", id: req.body.model.id ?? req.body.model.modelID ?? "" },
+          });
+        const text = (req.body?.parts ?? [])
+          .filter((p) => p?.type === "text" && typeof p.text === "string")
+          .map((p) => p.text as string)
+          .join("\n");
+        return ctx.session.prompt({ sessionID, text });
+      },
+    },
+    _client: {
+      post: async (req: { url?: string; body?: { sessionID?: string; destination?: { directory?: string } } }) => {
+        if (req?.url === "/experimental/control-plane/move-session") {
+          await ctx.session.move({ sessionID: req.body?.sessionID ?? "", directory: req.body?.destination?.directory ?? "" });
+          return { response: { status: 200 }, data: {} };
+        }
+        throw new Error(`doppler loader (v2): no transport for ${req?.url ?? "unknown url"}`);
+      },
+    },
+  };
+}
+
+// What actually loaded, in the same record shape `doppler plugin status` reads,
+// plus `unsupported`: the v1 hook names this host generation cannot serve.
+type LoaderV2Report = {
+  home: string;
+  plugins: Array<{ name: string; file: string; ok: boolean; error?: string; stamp?: string; copied?: boolean; unsupported?: string[] }>;
+  at: string;
+};
+
+// Load the personal root's plugins and register their hooks on the v2 domains.
+// Discovery, stamping, caching and reporting are the v1 machinery unchanged;
+// only the registration back end differs. Returns the cleanup that stops the
+// event subscription; the caller composes it with its own.
+export async function setupLoaderV2(ctx: LoaderV2Ctx): Promise<() => void> {
+  const home = personalRoot();
+  const dir = path.join(home, "plugins");
+  const files = rootPlugins(home);
+  const { known, copied, hadReport } = lastStamps(home);
+  const loaded: LoaderV2Report["plugins"] = [];
+  const keep = new Set<string>();
+
+  const chains = new Map<string, Array<(...args: unknown[]) => Promise<unknown>>>();
+  const unsupported = new Map<string, Set<string>>(); // entry label → hook names
+
+  const register = (label: string, h: Record<string, unknown> | undefined) => {
+    if (!h || typeof h !== "object") return;
+    for (const [key, value] of Object.entries(h)) {
+      if (typeof value !== "function") continue;
+      if (V2_TRANSLATED_HOOKS.has(key)) {
+        const chain = chains.get(key) ?? [];
+        chain.push(value as (...args: unknown[]) => Promise<unknown>);
+        chains.set(key, chain);
+        continue;
+      }
+      const set = unsupported.get(label) ?? new Set<string>();
+      set.add(key);
+      unsupported.set(label, set);
+    }
+  };
+
+  // The v1 PluginInput contract the plugin functions type against; the shim
+  // stands in for the parts of the v1 client the v2 context does not carry.
+  const input = {
+    client: v1ClientShim(ctx),
+    directory: ctx.location?.directory,
+    project: ctx.location?.project,
+  } as unknown as Parameters<typeof DopplerPluginLoader>[0];
+
+  for (const file of files) {
+    const full = path.join(dir, file);
+    const label = `${file.replace(/\.[cm]?[jt]s$/, "")}`;
+    const stamp = pluginStamp(full);
+    try {
+      const target = importTarget(home, dir, file, stamp, known, copied, hadReport);
+      if (target.cached) keep.add(target.cached);
+      let mod: Record<string, unknown>;
+      let used = target;
+      try {
+        mod = (await import(target.url)) as Record<string, unknown>;
+      } catch (first) {
+        if (!target.cached) throw first;
+        const retry = importTarget(home, dir, file, `${stamp}#retry`, known, copied, hadReport);
+        if (retry.cached) keep.add(retry.cached);
+        mod = (await import(retry.url)) as Record<string, unknown>;
+        used = retry;
+      }
+      const ranCopy = !!used.cached;
+      const fns = pluginFns(mod);
+      if (!fns.length) {
+        loaded.push({ name: label, file, ok: false, error: "exports no plugin function", stamp, copied: ranCopy });
+        continue;
+      }
+      for (const [name, fn] of fns) {
+        const result = await fn(input);
+        register(name === "default" ? label : `${label}:${name}`, result as Record<string, unknown>);
+        const entry: LoaderV2Report["plugins"][number] = {
+          name: name === "default" ? label : `${label}:${name}`,
+          file,
+          ok: true,
+          stamp,
+          copied: ranCopy,
+        };
+        const uns = unsupported.get(entry.name);
+        if (uns?.size) entry.unsupported = [...uns];
+        loaded.push(entry);
+      }
+    } catch (err) {
+      loaded.push({ name: label, file, ok: false, error: String((err as Error)?.message ?? err), stamp });
+    }
+  }
+
+  pruneCache(home, keep);
+
+  // Same ordering rule as v1: the chain runs in filename order, and every link
+  // sees the same arguments so output mutations survive.
+  const runChain = async (key: string, ...args: unknown[]) => {
+    for (const fn of chains.get(key) ?? []) await fn(...args);
+  };
+
+  // The report lands before any registration: a hook that throws at registration
+  // time must not take the record of what loaded down with it.
+  const report: LoaderV2Report = { home, plugins: loaded, at: new Date().toISOString() };
+  try {
+    fs.writeFileSync(path.join(home, "plugins.loaded.json"), `${JSON.stringify(report, null, 2)}\n`);
+  } catch {
+    // An unwritable root is not a reason to fail the session.
+  }
+
+  let stopped = false;
+  const controller = new AbortController();
+
+  // event → one subscription for the whole chain. The user-prompt synthesis
+  // lives with the prompt hook below, because the v2 event stream carries no
+  // user message content (assistant content only).
+  if (chains.has("event")) {
+    void (async () => {
+      try {
+        for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
+          if (stopped) break;
+          for (const translated of translateV1Event(event)) {
+            await runChain("event", { event: translated });
+          }
+        }
+      } catch {
+        // subscription closed
+      }
+    })();
+  }
+
+  // chat.message → the prompt hook. The v2 admission event names the session
+  // directly, so the v1 fingerprint machinery personal plugins never needed is
+  // not reproduced here; and the same admission feeds the v1 event stream the
+  // user-message tracking reads (a synthetic id per admission — the v1 message
+  // id was only ever a correlation key for these hooks).
+  if (chains.has("chat.message")) {
+    let userSeq = 0;
+    await ctx.session.hook("prompt", async (event: any) => {
+      const parts = [{ type: "text", text: event?.prompt?.text ?? "" }];
+      await runChain(
+        "chat.message",
+        { sessionID: event?.sessionID, agent: event?.agent, model: event?.model, variant: event?.variant },
+        { parts },
+      );
+      const userID = `usr_${++userSeq}`;
+      await runChain("event", { event: { type: "message.updated", properties: { info: { id: userID, role: "user", sessionID: event?.sessionID } } } });
+      if (parts[0].text)
+        await runChain("event", { event: { type: "message.part.updated", properties: { part: { type: "text", messageID: userID, text: parts[0].text } } } });
+    });
+  }
+
+  // tool.execute.before / after → the tool domain. output.args aliases the
+  // event's input object, so a v1 mutation reaches the caller the way it did
+  // under v1, and a throw still stops the call.
+  if (chains.has("tool.execute.before"))
+    await ctx.tool.hook("execute.before", async (event: any) => {
+      await runChain("tool.execute.before", { tool: event?.tool, sessionID: event?.sessionID }, { args: event?.input });
+    });
+  if (chains.has("tool.execute.after"))
+    await ctx.tool.hook("execute.after", async (event: any) => {
+      await runChain(
+        "tool.execute.after",
+        { tool: event?.tool, sessionID: event?.sessionID },
+        { result: event?.result, error: event?.error },
+      );
+    });
+
+  // The three context-stage v1 hooks all read from the v2 context hook, which
+  // runs immediately before every agent model request. Shapes pass through in
+  // the v2 form — the messages are v2 stored messages, not the v1 {info,parts}
+  // pair — so a plugin that pattern-matches the v1 shape sees nothing rather
+  // than something wrong.
+  if (chains.has("chat.params"))
+    await ctx.session.hook("context", async (event: any) => {
+      await runChain("chat.params", { sessionID: event?.sessionID, agent: event?.agent, model: event?.model }, { params: event?.options, headers: {} });
+    });
+  if (chains.has("experimental.chat.messages.transform"))
+    await ctx.session.hook("context", async (event: any) => {
+      await runChain("experimental.chat.messages.transform", { sessionID: event?.sessionID, agent: event?.agent, model: event?.model }, { messages: event?.messages });
+    });
+  if (chains.has("experimental.chat.system.transform"))
+    await ctx.session.hook("context", async (event: any) => {
+      await runChain("experimental.chat.system.transform", {}, { system: event?.system });
+    });
+
+  if (chains.has("chat.headers"))
+    await ctx.session.hook("model.request", async (event: any) => {
+      await runChain("chat.headers", { sessionID: event?.sessionID, model: event?.model, kind: event?.kind }, { headers: event?.headers });
+    });
+
+  if (chains.has("permission.ask"))
+    await ctx.permission.hook("evaluate", async (event: any) => {
+      await runChain(
+        "permission.ask",
+        { sessionID: event?.sessionID, action: event?.action, resource: event?.resources?.[0] },
+        { permission: event?.effect },
+      );
+    });
+
+  if (chains.has("shell.env"))
+    await ctx.shell.hook("create.before", async (event: any) => {
+      await runChain("shell.env", { cwd: event?.cwd, command: event?.command }, { env: event?.env });
+    });
+
+  return () => {
+    stopped = true;
+    controller.abort();
+  };
+}
