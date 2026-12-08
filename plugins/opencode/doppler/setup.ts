@@ -10,7 +10,7 @@ import { paths, globalAgentsMd, hasEntries, overlaySkillRoots } from "../../../s
 import { enforce, hookFiles, runHook, compiledPermission } from "../../../src/policy.ts";
 import { readAgents } from "../../../src/agents.ts";
 import { discoverSkills } from "../../../src/skills.ts";
-import { setupLoaderV2, type LoaderV2Ctx } from "./loader.ts";
+import { setupLoader, type LoaderCtx } from "./loader.ts";
 
 
 // Structural shape of the plugin context setup() receives, limited to what it calls.
@@ -202,7 +202,7 @@ export async function setup(ctx: SetupCtx): Promise<() => void> {
     // part, so the loader cannot be a second registered entry. A broken
     // personal root still degrades to "no personal plugins", never to
     // "opencode will not boot" — the catch below already enforces that.
-    cleanups.push(await setupLoaderV2(ctx as unknown as LoaderV2Ctx));
+    cleanups.push(await setupLoader(ctx as unknown as LoaderCtx));
   } catch {
     // best-effort: same contract as the V1 config hook
   }

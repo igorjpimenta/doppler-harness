@@ -346,16 +346,16 @@ test("a PluginModule object export is loaded, not just a bare function", async (
   r.cleanup();
 });
 
-// ===== V2: setupLoaderV2 — same discovery, translated registrations =====
+// ===== The host registration: setupLoader — same discovery, translated registrations =====
 
-// A v2 context mock. Every hook domain records its registrations so a test can
+// A host context mock. Every hook domain records its registrations so a test can
 // invoke them the way the host would, and the event source is a plain array
 // consumed once — the loader's subscription ends when the stream does.
-function v2Context(events = []) {
+function hostContext(events = []) {
   const registrations = { session: [], tool: [], permission: [], shell: [] };
   const switchCalls = [];
   const ctx = {
-    location: { directory: "/tmp/v2-dir", project: { id: "p1", directory: "/tmp/v2-dir", canonical: "/tmp/v2-dir" } },
+    location: { directory: "/tmp/host-dir", project: { id: "p1", directory: "/tmp/host-dir", canonical: "/tmp/host-dir" } },
     skill: { transform: async () => {} },
     agent: { transform: async () => {} },
     session: {
@@ -373,17 +373,17 @@ function v2Context(events = []) {
   return { ctx, registrations, switchCalls };
 }
 
-async function setupLoaderV2(r, events) {
-  const { ctx, registrations, switchCalls } = v2Context(events);
+async function setupLoader(r, events) {
+  const { ctx, registrations, switchCalls } = hostContext(events);
   const mod = await import(pathToFileURL(LOADER).href);
-  const cleanup = await mod.setupLoaderV2(ctx);
+  const cleanup = await mod.setupLoader(ctx);
   return { ctx, registrations, switchCalls, cleanup, mod };
 }
 
-test("translateV1Event maps the step-finish frame to the v1 message.updated info shape", async () => {
+test("toLegacyEvent maps the step-finish frame to the v1 message.updated info shape", async () => {
   const r = rootWith();
-  const { mod } = await setupLoaderV2(r, []);
-  const out = mod.translateV1Event({
+  const { mod } = await setupLoader(r, []);
+  const out = mod.toLegacyEvent({
     type: "session.step.ended",
     data: { sessionID: "s1", assistantMessageID: "msg_1", finish: "stop", tokens: { input: 5 }, cost: 0.2 },
   });
@@ -397,10 +397,10 @@ test("translateV1Event maps the step-finish frame to the v1 message.updated info
   r.cleanup();
 });
 
-test("translateV1Event maps assistant content parts and session lifecycle, and passes unknown events through", async () => {
+test("toLegacyEvent maps assistant content parts and session lifecycle, and passes unknown events through", async () => {
   const r = rootWith();
-  const { mod } = await setupLoaderV2(r, []);
-  const parts = mod.translateV1Event({
+  const { mod } = await setupLoader(r, []);
+  const parts = mod.toLegacyEvent({
     type: "session.message.content.updated",
     data: { sessionID: "s1", messageID: "msg_1", parts: [{ type: "text", text: "hi" }, { type: "other" }] },
   });
@@ -408,30 +408,30 @@ test("translateV1Event maps assistant content parts and session lifecycle, and p
   assert.equal(parts[0].type, "message.part.updated");
   assert.equal(parts[0].properties.part.text, "hi");
 
-  const created = mod.translateV1Event({
+  const created = mod.toLegacyEvent({
     type: "session.created",
     data: { sessionID: "s2", parentID: "p0", location: { directory: "/d" } },
   });
   assert.equal(created[0].properties.info.id, "s2");
   assert.equal(created[0].properties.info.parentID, "p0");
 
-  const idle = mod.translateV1Event({ type: "session.idle", data: { sessionID: "s3" } });
+  const idle = mod.toLegacyEvent({ type: "session.idle", data: { sessionID: "s3" } });
   assert.equal(idle[0].type, "session.idle");
   assert.equal(idle[0].properties.sessionID, "s3");
 
-  const unknown = mod.translateV1Event({ type: "custom.thing", data: { a: 1 } });
+  const unknown = mod.toLegacyEvent({ type: "custom.thing", data: { a: 1 } });
   assert.equal(unknown[0].type, "custom.thing", "unknown types pass through untranslated");
   assert.equal(unknown[0].properties.a, 1);
   r.cleanup();
 });
 
-test("v2: a plugin's event and tool hooks are registered on the v2 domains, and a tool mutation reaches the caller", async () => {
+test("a plugin's event and tool hooks are registered on the host domains, and a tool mutation reaches the caller", async () => {
   const r = rootWith();
   const seen = path.join(r.home, "seen.log");
   fs.writeFileSync(
-    path.join(r.dir, "v2plugin.js"),
+    path.join(r.dir, "hostplugin.js"),
     `
-export const V2 = async () => ({
+export const H = async () => ({
   event: async ({ event }) => {
     if (event.type !== "test.ping") return;
     const fs = await import("node:fs");
@@ -443,12 +443,12 @@ export const V2 = async () => ({
 });
 `,
   );
-  const { registrations, cleanup } = await setupLoaderV2(r, [
+  const { registrations, cleanup } = await setupLoader(r, [
     { type: "test.ping", data: { sessionID: "s9" } },
   ]);
   // The event chain ran off the static stream; give the void loop a beat.
   await new Promise((resolve) => setTimeout(resolve, 50));
-  assert.equal(fs.readFileSync(seen, "utf8").trim(), "fired:s9", "the v1 event shape reaches the plugin through the v2 subscription");
+  assert.equal(fs.readFileSync(seen, "utf8").trim(), "fired:s9", "the legacy event shape reaches the plugin through the host subscription");
   const toolHook = registrations.tool.find(([n]) => n === "execute.before");
   assert.ok(toolHook, "tool.execute.before is registered on the tool domain");
   const input = { prompt: "original" };
@@ -458,7 +458,7 @@ export const V2 = async () => ({
   r.cleanup();
 });
 
-test("v2: chat.message runs on the prompt hook and synthesizes the user message events", async () => {
+test("chat.message runs on the prompt hook and synthesizes the user message events", async () => {
   const r = rootWith();
   const seen = path.join(r.home, "seen.log");
   fs.writeFileSync(
@@ -479,7 +479,7 @@ export const C = async () => ({
 });
 `,
   );
-  const { registrations, cleanup } = await setupLoaderV2(r, []);
+  const { registrations, cleanup } = await setupLoader(r, []);
   const promptHook = registrations.session.find(([n]) => n === "prompt");
   assert.ok(promptHook, "chat.message is registered as the session prompt hook");
   await promptHook[1]({ sessionID: "s1", prompt: { text: "hello" } });
@@ -490,7 +490,7 @@ export const C = async () => ({
   r.cleanup();
 });
 
-test("v2: unsupported hooks are flagged in the report, not registered", async () => {
+test("unsupported hooks are flagged in the report, not registered", async () => {
   const r = rootWith();
   fs.writeFileSync(
     path.join(r.dir, "mixed.js"),
@@ -502,7 +502,7 @@ export const M = async () => ({
 });
 `,
   );
-  const { registrations, cleanup } = await setupLoaderV2(r, []);
+  const { registrations, cleanup } = await setupLoader(r, []);
   assert.ok(registrations.session.some(([n]) => n === "prompt"), "the supported hook is registered");
   const report = JSON.parse(fs.readFileSync(path.join(r.home, "plugins.loaded.json"), "utf8"));
   const entry = report.plugins.find((p) => p.name === "mixed:M");
@@ -512,12 +512,12 @@ export const M = async () => ({
   r.cleanup();
 });
 
-test("v2: the shim's promptAsync maps to prompt via the switch methods, and move-session maps to ctx.session.move", async () => {
+test("the shim's promptAsync maps to prompt via the switch methods, and move-session maps to ctx.session.move", async () => {
   const r = rootWith();
   fs.writeFileSync(path.join(r.dir, "calls.js"), `export const X = async () => ({});\n`);
-  const { switchCalls, cleanup } = await setupLoaderV2(r, []);
+  const { switchCalls, cleanup } = await setupLoader(r, []);
   const mod = await import(pathToFileURL(LOADER).href);
-  const shim = mod.v1ClientShim({
+  const shim = mod.legacyClient({
     location: { directory: "/d" },
     session: {
       hook: async () => {},
@@ -546,9 +546,9 @@ test("v2: the shim's promptAsync maps to prompt via the switch methods, and move
   r.cleanup();
 });
 
-test("v2: a broken plugin is skipped and the report records it, the loader never throws", async () => {
+test("a broken plugin is skipped and the report records it, the loader never throws", async () => {
   const r = rootWith({ "bad.js": "throw new Error('boom');\n", "good.js": `export const G = async () => ({});\n` });
-  const { cleanup } = await setupLoaderV2(r, []);
+  const { cleanup } = await setupLoader(r, []);
   const report = JSON.parse(fs.readFileSync(path.join(r.home, "plugins.loaded.json"), "utf8"));
   assert.equal(report.plugins.find((p) => p.name === "bad").ok, false);
   assert.equal(report.plugins.find((p) => p.name === "good:G").ok, true);

@@ -15,14 +15,14 @@
 // and what it does about a broken one is carry on: a personal root that has one
 // bad plugin is a session that should still work, not one that refuses to start.
 //
-// Two host generations, one file. V1 hosts call the bare-function export and get
-// the hooks object; V2 hosts reach the same discovery through
-// `setupLoaderV2(ctx)`, which the bridge's setup() calls — a v2 package has one
-// server part, so the loader cannot be a second registered entry. The v2 side
+// Two host generations, one file. The current host reaches the discovery
+// through `setupLoader(ctx)`, which the bridge's setup() calls — a package has
+// one server part, so the loader cannot be a second registered entry. That side
 // keeps the discovery, stamping and reporting machinery identical and
-// translates the v1 hook vocabulary onto the v2 domains: a personal root keeps
-// one body of plugin code across both hosts. What has no v2 counterpart is
-// reported, never silently dropped.
+// translates the legacy hook vocabulary onto the host's domains: a personal
+// root keeps one body of plugin code across both. What has no counterpart on
+// the current host is reported, never silently dropped. Legacy (v1) hosts call
+// the bare-function export and get the hooks object instead.
 
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -434,17 +434,17 @@ export const DopplerPluginLoader: Plugin = async (input: PluginInput) => {
 
 export default DopplerPluginLoader;
 
-// ===== V2: the same discovery, registered through the v2 context =====
+// ===== The host registration: the same discovery, through setup() =====
 //
-// The v2 host calls the bridge's setup(ctx); a package has one server part, so
+// The host calls the bridge's setup(ctx); a package has one server part, so
 // the loader rides along there instead of being a second config entry. What the
-// v1 `DopplerPluginLoader` returned as a hooks object, the v2 path registers on
-// the domain that owns each operation, translating shapes as it goes.
+// legacy `DopplerPluginLoader` returned as a hooks object, this path registers
+// on the domain that owns each operation, translating shapes as it goes.
 
-// Structural shape of the v2 plugin context, limited to what the loader calls.
+// Structural shape of the plugin context, limited to what the loader calls.
 // Declared locally like SetupCtx in setup.ts — the bridge keeps zero runtime
 // dependency on either SDK.
-export interface LoaderV2Ctx {
+export interface LoaderCtx {
   location: { directory: string; project?: { id: string; directory: string; canonical: string } | null };
   skill: { transform(cb: (editor: { add(skill: unknown): void }) => void): Promise<unknown> };
   session: {
@@ -460,10 +460,10 @@ export interface LoaderV2Ctx {
   event: { subscribe(options?: { types?: string[]; signal?: AbortSignal }): AsyncIterable<{ type: string; data?: Record<string, unknown> }> };
 }
 
-// The v1 hook names a v2 registration knows how to serve. Anything a plugin
-// returns outside this set (and the object-shaped tool/auth/provider maps) is
-// reported as unsupported rather than registered inert.
-const V2_TRANSLATED_HOOKS = new Set([
+// The legacy hook names this registration knows how to serve. Anything a
+// plugin returns outside this set (and the object-shaped tool/auth/provider
+// maps) is reported as unsupported rather than registered inert.
+const LEGACY_HOOKS = new Set([
   "event",
   "tool.execute.before",
   "tool.execute.after",
@@ -476,20 +476,21 @@ const V2_TRANSLATED_HOOKS = new Set([
   "experimental.chat.system.transform",
 ]);
 
-// v2 event → the v1 event shapes personal plugins were written against. A v2
-// type with no v1 counterpart passes through untranslated — a v1 plugin's own
-// type check simply never matches, which is the same "unknown event" behavior
-// the v1 host had.
+// A host event → the legacy event shapes personal plugins were written
+// against. A host type with no legacy counterpart passes through untranslated
+// — a legacy plugin's own type check simply never matches, which is the same
+// "unknown event" behavior the legacy host had.
 //   session.step.ended   carries the finished step's tokens/cost under data;
-//                        v1 delivered the same snapshot as message.updated
-//                        (info.role "assistant", info.finish).
-//   session.message.content.updated  is the v2 assistant-content stream; each
-//                        text part maps to one v1 message.part.updated.
-//   session.created      v2 data is a flat summary — rebuilt as the v1 info
-//                        object (id/directory/parentID are what the personal
-//                        plugins read).
+//                        legacy hosts delivered the same snapshot as
+//                        message.updated (info.role "assistant", info.finish).
+//   session.message.content.updated  is the host's assistant-content stream;
+//                        each text part maps to one legacy
+//                        message.part.updated.
+//   session.created      the host payload is a flat summary — rebuilt as the
+//                        legacy info object (id/directory/parentID are what
+//                        the personal plugins read).
 //   session.idle         same name, payload moved from properties to data.
-export function translateV1Event(event: { type: string; data?: Record<string, unknown> }): Array<{
+export function toLegacyEvent(event: { type: string; data?: Record<string, unknown> }): Array<{
   type: string;
   properties: Record<string, unknown>;
 }> {
@@ -540,15 +541,15 @@ export function translateV1Event(event: { type: string; data?: Record<string, un
   }
 }
 
-// The v1 PluginInput.client surface the personal plugins call, standing on v2
-// domain methods. Everything the v2 context does not carry is a no-op or a
-// throw the plugin's own safe() wrapper absorbs — a shim must degrade, never
-// invent.
-//   app.log / tui.showToast   v2 exposes neither from a server part; plugins
-//                             with their own sinks (a file, console) keep
-//                             working, and the worktree plugin's failure toast
-//                             is dropped.
-//   session.promptAsync       the v1 parts-array admission becomes a v2 text
+// The legacy PluginInput.client surface the personal plugins call, standing on
+// the host's domain methods. Everything the context does not carry is a no-op
+// or a throw the plugin's own safe() wrapper absorbs — a shim must degrade,
+// never invent.
+//   app.log / tui.showToast   the host exposes neither from a server part;
+//                             plugins with their own sinks (a file, console)
+//                             keep working, and the worktree plugin's failure
+//                             toast is dropped.
+//   session.promptAsync       the legacy parts-array admission becomes a text
 //                             prompt: text parts joined, non-text parts
 //                             dropped, agent/model re-pointed first via the
 //                             switch methods. Used only by the worktree
@@ -558,7 +559,7 @@ export function translateV1Event(event: { type: string; data?: Record<string, un
 //                             other URL throws, which safe() catches.
 // Exposed for the loader's own tests: the shim is otherwise only reachable
 // from inside a running plugin hook.
-export function v1ClientShim(ctx: LoaderV2Ctx) {
+export function legacyClient(ctx: LoaderCtx) {
   return {
     app: { log: async () => {} },
     tui: { showToast: async () => {} },
@@ -585,30 +586,30 @@ export function v1ClientShim(ctx: LoaderV2Ctx) {
           await ctx.session.move({ sessionID: req.body?.sessionID ?? "", directory: req.body?.destination?.directory ?? "" });
           return { response: { status: 200 }, data: {} };
         }
-        throw new Error(`doppler loader (v2): no transport for ${req?.url ?? "unknown url"}`);
+        throw new Error(`doppler loader: no transport for ${req?.url ?? "unknown url"}`);
       },
     },
   };
 }
 
 // What actually loaded, in the same record shape `doppler plugin status` reads,
-// plus `unsupported`: the v1 hook names this host generation cannot serve.
-type LoaderV2Report = {
+// plus `unsupported`: the legacy hook names this host cannot serve.
+type LoaderReport = {
   home: string;
   plugins: Array<{ name: string; file: string; ok: boolean; error?: string; stamp?: string; copied?: boolean; unsupported?: string[] }>;
   at: string;
 };
 
-// Load the personal root's plugins and register their hooks on the v2 domains.
-// Discovery, stamping, caching and reporting are the v1 machinery unchanged;
-// only the registration back end differs. Returns the cleanup that stops the
-// event subscription; the caller composes it with its own.
-export async function setupLoaderV2(ctx: LoaderV2Ctx): Promise<() => void> {
+// Load the personal root's plugins and register their hooks on the host's
+// domains. Discovery, stamping, caching and reporting are the legacy loader's
+// machinery unchanged; only the registration back end differs. Returns the
+// cleanup that stops the event subscription; the caller composes it with its own.
+export async function setupLoader(ctx: LoaderCtx): Promise<() => void> {
   const home = personalRoot();
   const dir = path.join(home, "plugins");
   const files = rootPlugins(home);
   const { known, copied, hadReport } = lastStamps(home);
-  const loaded: LoaderV2Report["plugins"] = [];
+  const loaded: LoaderReport["plugins"] = [];
   const keep = new Set<string>();
 
   const chains = new Map<string, Array<(...args: unknown[]) => Promise<unknown>>>();
@@ -618,7 +619,7 @@ export async function setupLoaderV2(ctx: LoaderV2Ctx): Promise<() => void> {
     if (!h || typeof h !== "object") return;
     for (const [key, value] of Object.entries(h)) {
       if (typeof value !== "function") continue;
-      if (V2_TRANSLATED_HOOKS.has(key)) {
+      if (LEGACY_HOOKS.has(key)) {
         const chain = chains.get(key) ?? [];
         chain.push(value as (...args: unknown[]) => Promise<unknown>);
         chains.set(key, chain);
@@ -630,10 +631,10 @@ export async function setupLoaderV2(ctx: LoaderV2Ctx): Promise<() => void> {
     }
   };
 
-  // The v1 PluginInput contract the plugin functions type against; the shim
-  // stands in for the parts of the v1 client the v2 context does not carry.
+  // The legacy PluginInput contract the plugin functions type against; the shim
+  // stands in for the parts of the legacy client the context does not carry.
   const input = {
-    client: v1ClientShim(ctx),
+    client: legacyClient(ctx),
     directory: ctx.location?.directory,
     project: ctx.location?.project,
   } as unknown as Parameters<typeof DopplerPluginLoader>[0];
@@ -665,7 +666,7 @@ export async function setupLoaderV2(ctx: LoaderV2Ctx): Promise<() => void> {
       for (const [name, fn] of fns) {
         const result = await fn(input);
         register(name === "default" ? label : `${label}:${name}`, result as Record<string, unknown>);
-        const entry: LoaderV2Report["plugins"][number] = {
+        const entry: LoaderReport["plugins"][number] = {
           name: name === "default" ? label : `${label}:${name}`,
           file,
           ok: true,
@@ -691,7 +692,7 @@ export async function setupLoaderV2(ctx: LoaderV2Ctx): Promise<() => void> {
 
   // The report lands before any registration: a hook that throws at registration
   // time must not take the record of what loaded down with it.
-  const report: LoaderV2Report = { home, plugins: loaded, at: new Date().toISOString() };
+  const report: LoaderReport = { home, plugins: loaded, at: new Date().toISOString() };
   try {
     fs.writeFileSync(path.join(home, "plugins.loaded.json"), `${JSON.stringify(report, null, 2)}\n`);
   } catch {
@@ -702,14 +703,14 @@ export async function setupLoaderV2(ctx: LoaderV2Ctx): Promise<() => void> {
   const controller = new AbortController();
 
   // event → one subscription for the whole chain. The user-prompt synthesis
-  // lives with the prompt hook below, because the v2 event stream carries no
-  // user message content (assistant content only).
+  // lives with the prompt hook below, because the host's event stream carries
+  // no user message content (assistant content only).
   if (chains.has("event")) {
     void (async () => {
       try {
         for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
           if (stopped) break;
-          for (const translated of translateV1Event(event)) {
+          for (const translated of toLegacyEvent(event)) {
             await runChain("event", { event: translated });
           }
         }
@@ -719,11 +720,12 @@ export async function setupLoaderV2(ctx: LoaderV2Ctx): Promise<() => void> {
     })();
   }
 
-  // chat.message → the prompt hook. The v2 admission event names the session
-  // directly, so the v1 fingerprint machinery personal plugins never needed is
-  // not reproduced here; and the same admission feeds the v1 event stream the
-  // user-message tracking reads (a synthetic id per admission — the v1 message
-  // id was only ever a correlation key for these hooks).
+  // chat.message → the prompt hook. The host's admission event names the
+  // session directly, so the legacy fingerprint machinery personal plugins
+  // never needed is not reproduced here; and the same admission feeds the
+  // event stream the user-message tracking reads (a synthetic id per
+  // admission — the legacy message id was only ever a correlation key for
+  // these hooks).
   if (chains.has("chat.message")) {
     let userSeq = 0;
     await ctx.session.hook("prompt", async (event: any) => {
@@ -756,11 +758,11 @@ export async function setupLoaderV2(ctx: LoaderV2Ctx): Promise<() => void> {
       );
     });
 
-  // The three context-stage v1 hooks all read from the v2 context hook, which
-  // runs immediately before every agent model request. Shapes pass through in
-  // the v2 form — the messages are v2 stored messages, not the v1 {info,parts}
-  // pair — so a plugin that pattern-matches the v1 shape sees nothing rather
-  // than something wrong.
+  // The three context-stage legacy hooks all read from the host's context
+  // hook, which runs immediately before every agent model request. Shapes
+  // pass through in the host's form — the messages are stored messages, not
+  // the legacy {info,parts} pair — so a plugin that pattern-matches the
+  // legacy shape sees nothing rather than something wrong.
   if (chains.has("chat.params"))
     await ctx.session.hook("context", async (event: any) => {
       await runChain("chat.params", { sessionID: event?.sessionID, agent: event?.agent, model: event?.model }, { params: event?.options, headers: {} });
