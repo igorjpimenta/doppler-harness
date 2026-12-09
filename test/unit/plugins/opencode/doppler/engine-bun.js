@@ -47,7 +47,7 @@ await mod[entry](client);
 fs.writeFileSync(ready, "ready\\n");
 const deadline = Date.now() + 15000;
 while (Date.now() < deadline) {
-  if (fs.readFileSync(installed, "utf8").includes("MARKER_V2")) break;
+  if (fs.readFileSync(installed, "utf8").includes("MARKER_CURRENT")) break;
   await new Promise((r) => setTimeout(r, 25));
 }
 await mod[entry](client);
@@ -63,8 +63,8 @@ async function adoptionUnder(runtime, entry, exportName) {
   // The package is the whole dist: the entries import their siblings, and a
   // copy of a unit missing one of its files is not a unit.
   fs.cpSync(DIST, installed, { recursive: true });
-  fs.writeFileSync(path.join(installed, "loader.js"), entryWithMarker("loader.js", "v1"));
-  fs.writeFileSync(path.join(installed, "doppler.js"), entryWithMarker("doppler.js", "v1"));
+  fs.writeFileSync(path.join(installed, "loader.js"), entryWithMarker("loader.js", "legacy"));
+  fs.writeFileSync(path.join(installed, "doppler.js"), entryWithMarker("doppler.js", "legacy"));
   // The built bridge resolves the core by package name; give the fixture the
   // same link the repo's postinstall makes, or the import dies in /var/folders.
   const repoRoot = path.resolve(DIST, "..", "..", "..", "..");
@@ -100,12 +100,12 @@ async function adoptionUnder(runtime, entry, exportName) {
     if (Date.now() > deadline) throw new Error(`timed out waiting for the child: ${stderr}`);
     await new Promise((r) => setTimeout(r, 25));
   }
-  fs.writeFileSync(path.join(installed, entry), entryWithMarker(entry, "v2") + "\n// MARKER_V2\n");
+  fs.writeFileSync(path.join(installed, entry), entryWithMarker(entry, "current") + "\n// MARKER_CURRENT\n");
 
   const code = await exited;
   assert.equal(code, 0, stderr);
   const markers = fs.readFileSync(log, "utf8");
-  assert.ok(markers.includes("v2"), `the new build ran: ${JSON.stringify(markers)}`);
+  assert.ok(markers.includes("current"), `the current build ran: ${JSON.stringify(markers)}`);
   assert.ok(fs.existsSync(path.join(home, ".engine-cache")), "the adopted build lives in the cache");
 }
 

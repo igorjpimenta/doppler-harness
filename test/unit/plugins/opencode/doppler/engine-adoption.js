@@ -35,7 +35,7 @@ test("a running loader adopts the build that replaced it", async () => {
   const log = path.join(home, "markers.log");
   fs.writeFileSync(log, "");
 
-  fs.writeFileSync(path.join(installed, "loader.js"), loaderWithMarker(installed, "v1"));
+  fs.writeFileSync(path.join(installed, "loader.js"), loaderWithMarker(installed, "legacy"));
   fs.copyFileSync(path.join(DIST, "doppler.js"), path.join(installed, "doppler.js"));
   // The package is the whole dist: the entries import the shared module, and a
   // copy of a unit missing one of its files is not a unit.
@@ -57,7 +57,7 @@ fs.writeFileSync(process.argv[4], "ready\\n");
 const installed = process.argv[3];
 const deadline = Date.now() + 15000;
 while (Date.now() < deadline) {
-  if (fs.readFileSync(installed, "utf8").includes("MARKER_V2")) break;
+  if (fs.readFileSync(installed, "utf8").includes("MARKER_CURRENT")) break;
   await new Promise((r) => setTimeout(r, 25));
 }
 await mod.DopplerPluginLoader(client);
@@ -85,14 +85,14 @@ await mod.DopplerPluginLoader(client);
   // changed before the import is not an update, it is just the file that got
   // imported.
   await waitFor(() => fs.existsSync(ready), 15000);
-  fs.writeFileSync(path.join(installed, "loader.js"), loaderWithMarker(installed, "v2") + "\n// MARKER_V2\n");
+  fs.writeFileSync(path.join(installed, "loader.js"), loaderWithMarker(installed, "current") + "\n// MARKER_CURRENT\n");
 
   const code = await exited;
   assert.equal(code, 0, stderr);
 
   // The second call must come from the new build, executed from the cache.
   const markers = fs.readFileSync(log, "utf8");
-  assert.ok(markers.includes("v2"), `the new build ran: ${JSON.stringify(markers)}`);
+  assert.ok(markers.includes("current"), `the current build ran: ${JSON.stringify(markers)}`);
   const cache = path.join(home, ".engine-cache");
   assert.ok(fs.existsSync(cache), `the adopted build lives in the cache: ${fs.readdirSync(home).join(", ")} | child: ${stderr}`);
 });
