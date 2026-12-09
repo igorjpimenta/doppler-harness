@@ -30,23 +30,34 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function auth() {
-  const password = process.env.OPENCODE_SERVER_PASSWORD;
-  if (!password) return {};
+function auth(password) {
   const user = process.env.OPENCODE_SERVER_USERNAME || "opencode";
   return { Authorization: `Basic ${Buffer.from(`${user}:${password}`).toString("base64")}` };
 }
 
-async function waitForHealth(base, tries = 60) {
-  for (let i = 0; i < tries; i += 1) {
-    try {
-      if ((await fetch(`${base}/global/health`, { headers: auth() })).ok) return;
-    } catch {
-      // not listening yet
-    }
-    await sleep(500);
-  }
-  throw new Error(`opencode did not come up on ${base}`);
+// v2 serve always requires auth, and prints its generated password on stdout —
+// so readiness is both signals at once: the password line has arrived and the
+// API answers with it.
+function waitForServer(base, logRef, tries = 60) {
+  return new Promise((resolve, reject) => {
+    let seen;
+    let n = 0;
+    const tick = async () => {
+      if (n >= tries) return reject(new Error(`opencode did not come up on ${base}`));
+      n += 1;
+      const password = seen ?? (seen = /server password (\S+)/.exec(logRef.log)?.[1]);
+      if (password) {
+        try {
+          const res = await fetch(`${base}/api/session/active`, { headers: auth(password) });
+          if (res.ok) return resolve(password);
+        } catch {
+          // not listening yet
+        }
+      }
+      setTimeout(tick, 500);
+    };
+    tick();
+  });
 }
 
 async function main() {
@@ -61,7 +72,7 @@ async function main() {
   const base = `http://127.0.0.1:${port}`;
   const server = spawn(
     process.env.OPENCODE_BIN || "opencode",
-    ["serve", "--port", String(port), "--hostname", "127.0.0.1", "--print-logs", "--log-level", "WARN"],
+    ["serve", "--port", String(port), "--hostname", "127.0.0.1", "--print-logs", "--log-level", "warn"],
     {
       cwd: dir,
       env: {
@@ -92,29 +103,38 @@ async function main() {
   const providerFailed = () => /stream error|session\.error|retry_error/i.test(log);
 
   try {
-    await waitForHealth(base);
+    const password = await waitForServer(base, { get log() { return log; } });
     pass(`server up on ${base}`);
     pass(`throwaway root ${home}`);
 
+    // The v2 API answers under /api/ and wraps object payloads in `data`;
+    // unwrap() normalizes that at each call site below.
     const call = async (method, route, body) => {
       const res = await fetch(base + route, {
         method,
-        headers: { ...auth(), "content-type": "application/json", "x-opencode-directory": dir },
+        headers: { ...auth(password), "content-type": "application/json", "x-opencode-directory": dir },
         body: body ? JSON.stringify(body) : undefined,
       });
       const text = await res.text();
       if (!res.ok) throw new Error(`${method} ${route} → ${res.status} ${text.slice(0, 160)}`);
       return text ? JSON.parse(text) : null;
     };
+    const unwrap = (x) => (x && typeof x === "object" && "data" in x ? x.data : x);
     const q = `?directory=${encodeURIComponent(dir)}`;
 
-    const patterns = async () => Object.keys((await call("GET", `/config${q}`)).permission?.bash ?? {});
-    // /session/status lists only sessions with work in flight; an entry that
-    // disappears is the session going idle, which is the boundary being tested.
+    // /api/config lists the resolved documents; the harness's splice is the
+    // document entry, whose info holds the config the v1 /config answered with.
+    const patterns = async () => {
+      const documents = unwrap(await call("GET", `/api/config${q}`));
+      const info = (Array.isArray(documents) ? documents : []).find((d) => d.type === "document")?.info;
+      return Object.keys(info?.permission?.bash ?? {});
+    };
+    // /session/status is per-session in v2; /session/active is the aggregate
+    // the gate reads: an entry that disappears is the session going idle,
+    // which is the boundary being tested.
     const busy = async (id) => {
-      const s = await call("GET", `/session/status${q}`);
-      const entry = (s ?? {})[id];
-      return typeof entry === "string" ? entry : (entry?.type ?? null);
+      const s = unwrap(await call("GET", `/api/session/active${q}`));
+      return s?.[id]?.type ?? null;
     };
 
     const pinned = process.env.DOPPLER_LIVE_MODEL ?? "";
@@ -122,19 +142,32 @@ async function main() {
     const model = providerID && modelID ? { providerID, modelID } : null;
     if (model) pass(`model pinned to ${pinned}`);
 
-    const session = await call("POST", `/session${q}`, {});
+    const session = unwrap(await call("POST", `/api/session${q}`, {}));
     const id = session.id;
 
     // Fired, not awaited: the edit has to land while this is in flight.
-    const turn = call("POST", `/session/${id}/message${q}`, {
-      parts: [{ type: "text", text: "Use the bash tool to run exactly: sleep 6 && echo turn-done" }],
-      ...(model ? { model } : {}),
+    if (model)
+      await call("POST", `/api/session/${id}/model${q}`, { model: { providerID, id: modelID } });
+    const turn = call("POST", `/api/session/${id}/prompt${q}`, {
+      text: "Use the bash tool to run exactly: sleep 6 && echo turn-done",
     }).catch((e) => ({ error: String(e.message) }));
 
     let running = false;
+    let neverRan = null;
     for (let i = 0; i < 100 && !running; i += 1) {
       await sleep(100);
-      running = (await busy(id)) === "busy";
+      running = (await busy(id)) === "running";
+      if (!running && i >= 20) {
+        // The turn can fail before its first step — a provider the plan does
+        // not cover, a no-route model. The message stream records it.
+        const idle = (unwrap(await call("GET", `/api/session/${id}/message${q}`)) ?? [])
+          .find((m) => m.type === "idle" && m.outcome === "failed");
+        if (idle) neverRan = idle.error?.message ?? "the turn failed before its first step";
+      }
+    }
+    if (neverRan) {
+      skip(`the turn never ran — ${neverRan}`);
+      return;
     }
     if (!running) {
       skip("the turn never went busy — nothing to race against");
@@ -159,8 +192,11 @@ async function main() {
 
     await turn;
 
-    const messages = await call("GET", `/session/${id}/message${q}`);
-    const said = (messages ?? []).flatMap((m) => m.parts ?? []).map((p) => p.text ?? "").join(" ");
+    const messages = unwrap(await call("GET", `/api/session/${id}/message${q}`));
+    const said = (messages ?? [])
+      .flatMap((m) => (m.type === "assistant" ? (m.content ?? []) : [m]))
+      .map((p) => p.text ?? "")
+      .join(" ");
     if (said.includes("turn-done")) pass("the turn survived the pending reload");
     else fail("the turn produced no output — the reload may have killed it");
 
