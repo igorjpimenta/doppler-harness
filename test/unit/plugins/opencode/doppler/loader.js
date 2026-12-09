@@ -396,6 +396,151 @@ test("toLegacyEvent maps the step-finish frame to the v1 message.updated info sh
   r.cleanup();
 });
 
+test("toLegacyEvent restores the model/agent a legacy message carried, and marks a compaction step", async () => {
+  const r = rootWith();
+  const { mod } = await setupLoader(r, []);
+  const step = mod.toLegacyEvent(
+    { type: "session.step.ended", data: { sessionID: "s1", assistantMessageID: "m1", finish: "stop", tokens: { input: 5 } } },
+    { model: { providerID: "p", modelID: "m" }, agent: "build", compaction: true },
+  );
+  assert.equal(step[0].properties.info.providerID, "p");
+  assert.equal(step[0].properties.info.modelID, "m");
+  assert.equal(step[0].properties.info.agent, "build");
+  assert.equal(step[0].properties.info.mode, "compaction", "a compaction run's step is marked so the legacy guard skips it");
+
+  const ended = mod.toLegacyEvent({ type: "session.compaction.ended", data: { sessionID: "s1" } });
+  assert.equal(ended[0].type, "session.compacted");
+  assert.equal(ended[0].properties.sessionID, "s1");
+  const failed = mod.toLegacyEvent({ type: "session.compaction.failed", data: { sessionID: "s2", error: "boom" } });
+  assert.equal(failed[0].type, "session.compacted");
+  r.cleanup();
+});
+
+test("legacyClient.summarize maps to the host compact and waits for the compaction to settle", async () => {
+  const r = rootWith();
+  const compacts = [];
+  const settled = [];
+  const mod = await import(pathToFileURL(LOADER).href);
+  const shim = mod.legacyClient(
+    {
+      location: { directory: "/d" },
+      session: {
+        hook: async () => {},
+        switchAgent: async () => {},
+        switchModel: async () => {},
+        prompt: async () => {},
+        move: async () => {},
+        compact: async (i) => compacts.push(i),
+      },
+    },
+    { awaitCompaction: async (id) => settled.push(id) },
+  );
+  await shim.session.summarize({ path: { id: "s1" }, body: { providerID: "p", modelID: "m", auto: true } });
+  assert.deepEqual(compacts, [{ sessionID: "s1" }], "only the session id crosses to the host");
+  assert.deepEqual(settled, ["s1"], "the caller resumes only after the compaction lifecycle settles");
+  await assert.rejects(() => shim.session.summarize({ path: {} }), /summarize requires path\.id/);
+  r.cleanup();
+});
+
+test("the loader feeds step meta and session.compacted to a legacy plugin, and summarize waits for the end event", async () => {
+  const r = rootWith();
+  const seen = path.join(r.home, "seen.log");
+  fs.writeFileSync(
+    path.join(r.dir, "cap.js"),
+    `
+export const Cap = async ({ client }) => ({
+  event: async ({ event }) => {
+    const fs = await import("node:fs");
+    const info = event.properties?.info;
+    if (event.type === "message.updated" && info?.role === "assistant") {
+      fs.appendFileSync(${JSON.stringify(seen)}, "step:" + info.providerID + "/" + info.modelID + ":" + info.mode + "\\n");
+      // Detached, like context-cap: awaiting summarize here would hold the
+      // event chain that must deliver session.compaction.ended.
+      void client.session
+        .summarize({ path: { id: info.sessionID }, body: { providerID: info.providerID, modelID: info.modelID } })
+        .then(() => fs.appendFileSync(${JSON.stringify(seen)}, "summarize-resolved\\n"));
+    }
+    if (event.type === "session.compacted") fs.appendFileSync(${JSON.stringify(seen)}, "compacted\\n");
+  },
+});
+`,
+  );
+  const queue = [];
+  const waiters = [];
+  const registrations = { session: [], tool: [], permission: [], shell: [] };
+  const compacts = [];
+  const ctx = {
+    location: { directory: "/tmp/host-dir", project: null },
+    skill: { transform: async () => {} },
+    session: {
+      hook: async (name, cb) => registrations.session.push([name, cb]),
+      switchAgent: async () => {},
+      switchModel: async () => {},
+      prompt: async () => {},
+      move: async () => {},
+      compact: async (i) => compacts.push(i),
+    },
+    tool: { hook: async (name, cb) => registrations.tool.push([name, cb]) },
+    permission: { hook: async (name, cb) => registrations.permission.push([name, cb]) },
+    shell: { hook: async (name, cb) => registrations.shell.push([name, cb]) },
+    event: {
+      subscribe: async function* () {
+        for (;;) {
+          if (!queue.length) await new Promise((resolve) => waiters.push(resolve));
+          const next = queue.shift();
+          if (next) yield next;
+        }
+      },
+    },
+  };
+  const mod = await import(pathToFileURL(LOADER).href);
+  const cleanup = await mod.setupLoader(ctx);
+  const push = (event) => {
+    queue.push(event);
+    if (waiters.length) waiters.shift()();
+  };
+  const beat = () => new Promise((resolve) => setTimeout(resolve, 30));
+
+  push({ type: "session.step.started", data: { sessionID: "s1", agent: "build", model: { providerID: "p", id: "m" } } });
+  push({ type: "session.step.ended", data: { sessionID: "s1", assistantMessageID: "a1", finish: "stop", tokens: { input: 9 } } });
+  await beat();
+  assert.deepEqual(compacts, [{ sessionID: "s1" }], "the legacy summarize reached the host compact");
+  assert.ok(!fs.readFileSync(seen, "utf8").includes("summarize-resolved"), "summarize is still held while the compaction runs");
+
+  push({ type: "session.compaction.started", data: { sessionID: "s1" } });
+  push({ type: "session.compaction.ended", data: { sessionID: "s1" } });
+  await beat();
+  const lines = fs.readFileSync(seen, "utf8").trim().split("\n");
+  assert.ok(lines.includes("step:p/m:undefined"), "the step carries the model the host only stated on step.started");
+  assert.ok(lines.includes("compacted"), "compaction end reaches the legacy event chain");
+  assert.ok(lines.includes("summarize-resolved"), "and releases the awaited summarize");
+  cleanup();
+  r.cleanup();
+});
+
+test("chat.message receives the v1 model shape from the host ref", async () => {
+  const r = rootWith();
+  const seen = path.join(r.home, "seen.log");
+  fs.writeFileSync(
+    path.join(r.dir, "chat.js"),
+    `
+export const C = async () => ({
+  "chat.message": async (input) => {
+    const fs = await import("node:fs");
+    fs.appendFileSync(${JSON.stringify(seen)}, input.model?.providerID + "/" + input.model?.modelID + "\\n");
+  },
+  event: async () => {},
+});
+`,
+  );
+  const { registrations, cleanup } = await setupLoader(r, []);
+  const promptHook = registrations.session.find(([n]) => n === "prompt");
+  await promptHook[1]({ sessionID: "s1", prompt: { text: "hi" }, model: { providerID: "p", id: "m" } });
+  assert.equal(fs.readFileSync(seen, "utf8").trim(), "p/m");
+  cleanup();
+  r.cleanup();
+});
+
 test("toLegacyEvent maps assistant content parts and session lifecycle, and passes unknown events through", async () => {
   const r = rootWith();
   const { mod } = await setupLoader(r, []);

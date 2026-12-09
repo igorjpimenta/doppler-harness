@@ -39,6 +39,11 @@ function personalRoot() {
 // about, and the loader must be a no-op for them.
 const PLUGIN_EXT = new Set([".js", ".mjs", ".ts"]);
 
+// The v1 summarize response failed around five minutes in while the server kept
+// compacting. Match that ceiling: a lost compaction event delays the caller, it
+// does not wedge the session forever.
+const COMPACTION_WAIT_MS = 5 * 60_000;
+
 function rootPlugins(home: string) {
   const dir = path.join(home, "plugins");
   let names: string[];
@@ -427,6 +432,7 @@ export interface LoaderCtx {
     switchAgent(input: { sessionID: string; agent: string }): Promise<unknown>;
     switchModel(input: { sessionID: string; model: { providerID: string; id: string } }): Promise<unknown>;
     prompt(input: { sessionID: string; text: string }): Promise<unknown>;
+    compact(input: { sessionID: string }): Promise<unknown>;
     move(input: { sessionID: string; directory: string }): Promise<unknown>;
   };
   tool: { hook(name: string, cb: (event: never) => void | Promise<void>): Promise<unknown> };
@@ -454,7 +460,23 @@ const LEGACY_HOOKS = new Set([
 // with no legacy counterpart passes through untranslated, so a legacy
 // plugin's own type check never matches — the legacy host's "unknown event"
 // behavior.
-export function toLegacyEvent(event: { type: string; data?: Record<string, unknown> }): Array<{
+//
+// `meta` carries what the legacy message carried on the message itself but the
+// host states only elsewhere: the model and agent a step ran with (from
+// session.step.started / session.model.selected), and whether the step belongs
+// to a compaction run (from session.compaction.started). A legacy plugin gates
+// on providerID/modelID and skips compaction messages by mode/summary/agent;
+// without this it either never fires or re-summarizes the summary.
+export interface LegacyStepMeta {
+  model?: { providerID?: string; modelID?: string };
+  agent?: string;
+  compaction?: boolean;
+}
+
+export function toLegacyEvent(
+  event: { type: string; data?: Record<string, unknown> },
+  meta?: LegacyStepMeta,
+): Array<{
   type: string;
   properties: Record<string, unknown>;
 }> {
@@ -472,10 +494,19 @@ export function toLegacyEvent(event: { type: string; data?: Record<string, unkno
               finish: data.finish ?? null,
               tokens: data.tokens ?? null,
               cost: data.cost,
+              ...(meta?.model?.providerID ? { providerID: meta.model.providerID } : {}),
+              ...(meta?.model?.modelID ? { modelID: meta.model.modelID } : {}),
+              ...(meta?.agent ? { agent: meta.agent } : {}),
+              ...(meta?.compaction ? { mode: "compaction" } : {}),
             },
           },
         },
       ];
+    case "session.compaction.ended":
+      return [{ type: "session.compacted", properties: { sessionID: data.sessionID } }];
+    case "session.compaction.failed":
+      return [{ type: "session.compacted", properties: { sessionID: data.sessionID, error: data.error } }];
+
     case "session.message.content.updated": {
       const parts = (Array.isArray(data.content) ? data.content : Array.isArray(data.parts) ? data.parts : []);
       return parts
@@ -508,11 +539,30 @@ export function toLegacyEvent(event: { type: string; data?: Record<string, unkno
 // The legacy client surface personal plugins call, standing on the host's
 // domain methods. What the context does not carry degrades to a no-op or a
 // throw — never invented. Exposed for the loader's own tests.
-export function legacyClient(ctx: LoaderCtx) {
+//
+// `host.awaitCompaction` keeps the legacy summarize contract: v1 summarize
+// resolved when the summary was done, so a caller held its in-flight flag for
+// the whole run. The host's compact() resolves at admission instead; without
+// the wait a caller would clear its flag while the compaction was still
+// running and fire a second one.
+export function legacyClient(
+  ctx: LoaderCtx,
+  host: { awaitCompaction?(sessionID: string): Promise<void> } = {},
+) {
   return {
     app: { log: async () => {} },
     tui: { showToast: async () => {} },
     session: {
+      // v1 takes { path: { id }, body: { providerID, modelID, auto } }. The body
+      // selected the model that writes the summary; the v2 host compacts with
+      // the session's own model, so only the id is used.
+      summarize: async (req: { path?: { id?: string } }) => {
+        const sessionID = req?.path?.id;
+        if (!sessionID) throw new Error("summarize requires path.id");
+        await ctx.session.compact({ sessionID });
+        if (host.awaitCompaction) await host.awaitCompaction(sessionID);
+        return { data: true };
+      },
       promptAsync: async (req: { path?: { id?: string }; body?: { parts?: Array<{ type: string; text?: string }>; agent?: string; model?: { providerID?: string; modelID?: string; id?: string } } }) => {
         const sessionID = req?.path?.id;
         if (!sessionID) throw new Error("promptAsync requires path.id");
@@ -578,8 +628,35 @@ export async function setupLoader(ctx: LoaderCtx): Promise<() => void> {
     }
   };
 
+  // What a legacy message carried on itself but the host states in other
+  // events: the model/agent a session runs with (session.step.started,
+  // session.model.selected, the prompt hook) and whether a compaction run is
+  // active (session.compaction.started/.ended). A legacy plugin gates on
+  // providerID/modelID and skips compaction messages by mode/agent.
+  const sessionModel = new Map<string, { providerID?: string; modelID?: string }>();
+  const sessionAgent = new Map<string, string>();
+  const compacting = new Set<string>();
+
+  // v1 summarize resolved when the summary was finished. The host's compact()
+  // resolves at admission, so summarize waits here for the compaction lifecycle
+  // to settle (5 min, the point the v1 client's own fetch gave up).
+  const waiting = new Map<string, (error?: Error) => void>();
+  const awaitCompaction = (sessionID: string) =>
+    new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        waiting.delete(sessionID);
+        resolve();
+      }, COMPACTION_WAIT_MS);
+      waiting.set(sessionID, (error?: Error) => {
+        clearTimeout(timer);
+        waiting.delete(sessionID);
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+
   const input = {
-    client: legacyClient(ctx),
+    client: legacyClient(ctx, { awaitCompaction }),
     directory: ctx.location?.directory,
     project: ctx.location?.project,
   } as unknown as Parameters<typeof DopplerPluginLoader>[0];
@@ -648,13 +725,37 @@ export async function setupLoader(ctx: LoaderCtx): Promise<() => void> {
   const controller = new AbortController();
 
   // The host stream carries no user-message content (assistant only); the
-  // prompt hook below synthesizes it.
-  if (chains.has("event")) {
+  // prompt hook below synthesizes it. It is also the only source of the model,
+  // agent and compaction lifecycle the legacy event shape embeds, so it runs
+  // whenever any legacy hook is registered.
+  if (chains.size > 0) {
     void (async () => {
       try {
         for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
           if (stopped) break;
-          for (const translated of toLegacyEvent(event)) {
+          const data = (event?.data ?? {}) as Record<string, any>;
+          const sessionID = typeof data?.sessionID === "string" ? data.sessionID : undefined;
+          const model = data?.model as { providerID?: string; id?: string; modelID?: string } | undefined;
+          if (sessionID && model) {
+            const modelID = model.modelID ?? model.id;
+            if (model.providerID && modelID) sessionModel.set(sessionID, { providerID: model.providerID, modelID });
+          }
+          if (sessionID && typeof data?.agent === "string") sessionAgent.set(sessionID, data.agent);
+          if (sessionID && event.type === "session.compaction.started") compacting.add(sessionID);
+          if (sessionID && (event.type === "session.compaction.ended" || event.type === "session.compaction.failed")) {
+            compacting.delete(sessionID);
+            waiting.get(sessionID)?.(
+              event.type === "session.compaction.failed"
+                ? new Error(String(data?.error?.message ?? data?.error ?? "compaction failed"))
+                : undefined,
+            );
+          }
+          const meta: LegacyStepMeta = {
+            model: sessionID ? sessionModel.get(sessionID) : undefined,
+            agent: sessionID ? sessionAgent.get(sessionID) : undefined,
+            compaction: sessionID ? compacting.has(sessionID) : undefined,
+          };
+          for (const translated of toLegacyEvent(event, meta)) {
             await runChain("event", { event: translated });
           }
         }
@@ -665,18 +766,32 @@ export async function setupLoader(ctx: LoaderCtx): Promise<() => void> {
   }
 
   // The prompt hook feeds the event chain the user-message pair legacy
-  // plugins track; the id is synthetic — only a correlation key.
+  // plugins track; the id is synthetic — only a correlation key. The model is
+  // normalized to v1's { providerID, modelID }: the host's ref is
+  // { providerID, id }.
   if (chains.has("chat.message")) {
     let userSeq = 0;
     await ctx.session.hook("prompt", async (event: any) => {
+      const sessionID = event?.sessionID as string | undefined;
+      const promptModel = event?.model as { providerID?: string; id?: string; modelID?: string } | undefined;
+      if (sessionID && promptModel) {
+        const modelID = promptModel.modelID ?? promptModel.id;
+        if (promptModel.providerID && modelID) sessionModel.set(sessionID, { providerID: promptModel.providerID, modelID });
+      }
+      if (sessionID && typeof event?.agent === "string") sessionAgent.set(sessionID, event.agent);
       const parts = [{ type: "text", text: event?.prompt?.text ?? "" }];
       await runChain(
         "chat.message",
-        { sessionID: event?.sessionID, agent: event?.agent, model: event?.model, variant: event?.variant },
+        {
+          sessionID,
+          agent: event?.agent ?? (sessionID ? sessionAgent.get(sessionID) : undefined),
+          model: sessionID ? sessionModel.get(sessionID) : undefined,
+          variant: event?.variant,
+        },
         { parts },
       );
       const userID = `usr_${++userSeq}`;
-      await runChain("event", { event: { type: "message.updated", properties: { info: { id: userID, role: "user", sessionID: event?.sessionID } } } });
+      await runChain("event", { event: { type: "message.updated", properties: { info: { id: userID, role: "user", sessionID } } } });
       if (parts[0].text)
         await runChain("event", { event: { type: "message.part.updated", properties: { part: { type: "text", messageID: userID, text: parts[0].text } } } });
     });
