@@ -167,7 +167,7 @@ Automatic live refresh can be turned off with `DOPPLER_RELOAD=off`, which leaves
   .reload                         generated: bumped by `doppler reload`
 
 package root — @igorjpimenta/doppler-harness (the core)
-  src/                            the engine: paths, report, policy, agents, skills
+  src/                            the engine: paths, report, policy, agents, skills, plugins
   bin/doppler.mjs                 the CLI and installer
   scripts/                        build helpers + the dev self-link
   policy/*.example.*              formats and worked examples, seeded on first run
@@ -187,6 +187,18 @@ OpenCode 1.x stays as legacy compatibility until that support window closes: it
 takes an absolute `file://` URL under the singular `plugin` key instead, never
 calls `setup`, and reads `server()` — the legacy export — which a current host
 never calls. Both shapes return the same behavior in the shape their host expects.
+
+**Plugins are harness-neutral.** A file in `~/.doppler/plugins/` may export
+`{ id, setup(api) }`: doppler's own protocol (`src/plugins.ts`). The plugin asks
+for capabilities — `session.onContext`, `session.onPrompt`, `events.subscribe`,
+`session.compact`, `log` — and never names a host hook. Each bridge maps those
+onto its harness and version, and fills what the host leaves out: OpenCode 1.x's
+messages transform carries no session id, so that adapter correlates the prompt
+it just saw; the current host speaks `session.step.ended`, so that adapter
+normalizes a step. A plugin written once runs on every harness that ships an
+adapter, and a harness upgrade changes the adapter rather than every plugin.
+The older host-shaped exports (`server`, a bare function) keep working, so one
+root can mix protocol and legacy plugins during a move.
 
 The package ships no content. `install` creates the directories, seeds the
 policy *formats*, and registers the bridge; everything else is yours to write.

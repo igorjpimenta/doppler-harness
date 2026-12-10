@@ -16,6 +16,10 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const DIST = path.join(path.dirname(fileURLToPath(import.meta.url)), "../../../../../plugins/opencode/doppler", "dist");
+// An install carries the bridge's dependencies beside its dist: the entry
+// imports the core by package name, and the self-update copies that
+// node_modules along with the unit. The temp install below mirrors that.
+const ROOT = path.resolve(DIST, "../../../..");
 
 function tempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -40,6 +44,8 @@ test("a running loader adopts the build that replaced it", async () => {
   // The package is the whole dist: the entries import the shared module, and a
   // copy of a unit missing one of its files is not a unit.
   fs.copyFileSync(path.join(DIST, "engine-update.js"), path.join(installed, "engine-update.js"));
+  fs.mkdirSync(path.join(installed, "node_modules", "@igorjpimenta"), { recursive: true });
+  fs.symlinkSync(ROOT, path.join(installed, "node_modules", "@igorjpimenta", "doppler-harness"), "dir");
 
   // The child is the harness: it imports the installed entry once, calls it,
   // waits for the package on disk to change, and calls it again.
